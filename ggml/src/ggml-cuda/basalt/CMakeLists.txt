@@ -176,7 +176,9 @@ ggml_basalt_target(ggml-basalt-qsa-rows "${_basalt_arch}" glue/qsa_rows_q80.cu)
 set(_basalt_targets ggml-basalt-core-glue ggml-basalt-kernels ggml-basalt-kernels-tile ggml-basalt-mmq
     ggml-basalt-prefill-fp8 ggml-basalt-fp8-tma ggml-basalt-window-gemm ggml-basalt-prefill-fp4
     ggml-basalt-prefill-mxfp8 ggml-basalt-prefill-i8 ggml-basalt-prefill-q8 ggml-basalt-hc-fp8-mix
-    ggml-basalt-prefill-kernels ggml-basalt-prompt-union ggml-basalt-qsa-select ggml-basalt-qsa-rows)
+    ggml-basalt-prefill-kernels ggml-basalt-prompt-union)
+# Round M (the prompt read's kernels): the selection and the q8_0 union attention, on their own line
+list(APPEND _basalt_targets ggml-basalt-qsa-select ggml-basalt-qsa-rows)
 
 # Round K, design b, compiled only until its glue and its run on the card: Basalt's QSA prompt attention, whose KV_MODE 4
 # reads q4_0 K and V blocks as exact int8 codes with each block's scale applied in FP32 (Basalt builds it for the

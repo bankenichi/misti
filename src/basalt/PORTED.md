@@ -738,6 +738,42 @@ decision of each switch the variable names (ON, or OFF with the reason), and eac
 | `src/models/qwen4exp/kernels/native_qsa_indexer.cu` | `src/models/qwen4exp/kernels/native_qsa_indexer.cu` | none |
 | `src/models/qwen4exp/kernels/native_qsa_indexer_body.inc` | `src/models/qwen4exp/kernels/native_qsa_indexer_body.inc` | none |
 
+Round M, the prompt read's kernels (`docs/development/basalt-port.md`, "Round M: the prompt read's kernels"):
+
+- The cell-ids attention (`qsarows`): the fork's cell-ids QSA path (`LLAMA_QSA_IDS=1`) gives FlashAttention each
+  query's selected cells as ids (`ggml_flash_attn_ext_rows`) over the q8_0 cache. Basalt's block-union kernel and its
+  split-D fallback (`qsa_prompt_union.cu`, ported in round L) read FP16 pools or Basalt's own INT8 layout, so the
+  fork's file `glue/qsa_rows_q80.cu` (fork code, not a port) carries Basalt's `union_kernel` unchanged and its two
+  attention kernels with one change each: the stage copies a cell's q8_0 row (34-byte blocks) into shared memory and
+  expands it to FP16 there (the codes exact, the block scale applied as Basalt's INT8 mode applies its own), so the
+  cache is read in place and nothing is converted. The glue (`ggml/src/ggml-cuda/basalt-qsa-rows.cu`) builds Basalt's
+  `ids` and `steps` from the node's cell ids and mask (live cells compacted, the largest last, as `union_kernel`
+  reads it).
+- The selection (`qsaselect`): Basalt's prompt selection, ported unchanged as target `ggml-basalt-qsa-select`
+  (table below): `qsa_block_scores_bf16` (NInfer's BF16 block scorer, credited in Basalt's THIRD_PARTY_LICENSES),
+  `qsa_block_topk_part` (the partitioned radix top-k) and the scorers and top-k they fall back to.
+
+| Fork file (under `ggml/src/ggml-cuda/basalt/`) | Basalt file | Changes |
+|---|---|---|
+| `include/basalt/models/qwen4exp/kernels/qsa_select.hpp` | `include/basalt/models/qwen4exp/kernels/qsa_select.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/qsa_two_pass.hpp` | `include/basalt/models/qwen4exp/kernels/qsa_two_pass.hpp` | none |
+| `src/models/qwen4exp/kernels/qsa_select.cu` | `src/models/qwen4exp/kernels/qsa_select.cu` | none |
+| `src/models/qwen4exp/kernels/qsa_topk_part.cu` | `src/models/qwen4exp/kernels/qsa_topk_part.cu` | none |
+| `src/models/qwen4exp/kernels/qsa_select_wide.cu` | `src/models/qwen4exp/kernels/qsa_select_wide.cu` | none |
+
+| Fork file | What it is |
+|---|---|
+| `ggml/src/ggml-cuda/basalt/glue/qsa_rows_q80.cu` | Basalt's `union_kernel` (unchanged) and its `union_attn_kernel` / `split_d_kernel` with the q8_0 stage (`union_attn_q80_kernel`, `split_d_q80_kernel`); derived from Basalt (MIT) and NInfer (Apache-2.0), written by an AI agent |
+| `ggml/src/ggml-cuda/basalt-qsa-rows.cu` | the glue of `qsarows`: the node match, the lists kernel, the launches, the use counter |
+
+Round M hooks (the hook table's rows of `qsarows` and `qsaselect`):
+
+| File | Function or place | Identifier | What it does |
+|---|---|---|---|
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_compute_forward` (`GGML_OP_FLASH_ATTN_EXT`) | `ggml_cuda_basalt_qsa_rows(ctx, dst)` | the cell-ids QSA attention on Basalt's union kernel, q8_0 in place (`qsarows`, opt-in) |
+| `ggml/src/ggml-cuda/basalt/CMakeLists.txt` | the targets | `ggml-basalt-qsa-rows`, `ggml-basalt-qsa-select`, `list(APPEND _basalt_targets ...)` | round M's targets linked into ggml-cuda |
+| `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `test_qsa_rows` | the union and split-D kernels against the CPU |
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
