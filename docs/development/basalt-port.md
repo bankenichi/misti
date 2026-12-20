@@ -3159,13 +3159,44 @@ equal, and r4 (9,387 tokens) differs from its first token, since the server read
 small window, which takes the op. Both r4 answers, read again with a cap of 200 tokens, are coherent and neither loops
 (the chain's lists the lens entries and runs to the cap; the op's names entry 8's subject, wind and time, slips on
 entry 19's figures for the change, and stops on its own at 93 tokens). That is no quality verdict; the KLD row gives
-one. The gather stays: the fork's indexer cache keeps the pooled rows among the per-cell rows and the
+one. The gather stayed in this step: the fork's indexer cache keeps the pooled rows among the per-cell rows and the
 op takes the pooled keys as one contiguous tensor, so the gather goes only with the pooled-only indexer cache
-(Basalt's layout), whose worth the 512k job's `kv_gap_150k` arm left unresolved (-1.7 %, within the spread).
+(Basalt's layout), whose worth the 512k job's `kv_gap_150k` arm left unresolved (-1.7 %, within the spread); the
+next paragraph adds that store.
 `indexer_append` (the new cells' pooled keys) does not grow with depth and is not ported.
 
-Not yet answered: what the grid, the kept sampler, `qsadec` and the decode selection save a step on the card, and
-whether the KLD at `-ub 16` of the grid, `qsadec` and the decode selection (Basalt's rule) stays at the floor.
+**The pooled keys in place (`LLAMA_QSA_POOLED_STORE`).** The gather of the pooled keys (a GET_ROWS of q8_0 rep rows,
+0.582 ms a graph at 150k, the table above) goes with Basalt's pooled-only store. Basalt keeps the pooled keys alone
+(`idx_pooled`, `decode/layer.cpp`: max_cells / block + 2 F32 rows of idx_dim a QSA layer) and its scorer reads them in
+place (`qsa_block_scores`: pooled + b x stride). The fork's hybrid indexer memory now keeps the same rows beside its
+q8_0 rep rows (`pstore_enable`, fork code: Basalt's store is an arena array, here a ggml tensor a layer):
+kpool_pad(cells / 4) rows for the pools plus n_ubatch / 4 + 2 scratch rows for a ubatch's padded new entries, F32 of
+128, on the layer's indexer buffer type, zeroed at load (a padded pool reads a row no pool wrote yet, which must be
+finite). The graph writes each fresh pooled key to its pool's row (the pool's index in the sequence) beside the rep
+row and hands the QSA layer a view of the store's first n_pool rows in place of the gather; the padded pools read rows
+no live pool owns, invisible as the gather's dummy rows are. The rep rows and the key | gate rows stay: they re-pool
+after a sequence edit, and an edit or a state load stales the pools, so the next ubatch rewrites the rep rows and the
+store alike. `=1` stores the q8_0 values the gather reads (a round trip through the rep rows' type: the gather's
+bits); `=2` stores Basalt's unrounded FP32, another rule, which needs its own KLD row. One sequence only (`n_seq_max`
+1, the harness's `-np 1`): pools shared by sequences have one rep row, so with more the switch prints OFF. Size: at
+-c 524288 and -ub 4096, 132,162 rows of 512 bytes, about 64.5 MiB a QSA layer, allocated at load beside the elastic
+KV. It does not grow; it is sized for the full context, where Basalt's grows with its arena's backed cells. Not
+ported: Basalt's dropping of the per-cell rows (they re-pool after edits here; dropping them changes the cache's
+layout and its saved state). Stderr: `llama_context: QSA pooled-key store ON (...)` or `OFF (<why>)` at load,
+`llama_context: QSA pooled-key store: N ubatches, N layer passes` at powers of two and at exit.
+CPU check (the card hidden, `m_decode_check.py`, 96 tokens a request, `-c 12288`; the ON line: 10 QSA layers, 15.9
+MiB, 3,136 pool rows + 130 scratch rows of 128 F32): `=1` (`pstore`) and `=1` with the grid (`grid_pstore`) give the
+greedy tokens of the gather (`ref`) on all four requests, r4 (9,387 tokens, past the top-k budget) included, every
+line engaged (the store at 128 ubatches and 1,280 layer passes; the grid on a k-pool count 16 times). `=2`
+(`pstore_f32`, Basalt's unrounded FP32) differs, as its rule does: r1 at token 13, r2 at 42, r3 at 26, r4 at 0; the
+KLD row that must decide it is not yet in a job (`m_decode2.bat` runs `kld16_pstore` for `=1` only). The ref arm ran
+in one launch (mcheck_7) and the store's arms in the next (mcheck_8, after the grid fix above, which without the
+elastic KV changes nothing), the same build otherwise. **Not run on the card**: `m_decode2.bat`'s `dec_pstore`,
+`stack_pstore` and `kld16_pstore` measure what it saves and hold it to the floor.
+
+Not yet answered: what the grid, the kept sampler, `qsadec`, the decode selection and the pooled-key store save a
+step on the card, and whether the KLD at `-ub 16` of the grid, `qsadec`, the decode selection (Basalt's rule) and the
+store stays at the floor.
 
 ### Round M: the prompt read's kernels (2026-12-20, built without the card)
 
