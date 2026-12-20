@@ -2970,6 +2970,17 @@ What the timing line should show: "guard and regrow" drops from 1.39 ms a call t
 The RAM copy, Basalt's `ple-io: ram`, is `--lazy-mode off` in the fork: the table is then resident like the other mapped weights, is not listed for prefetch, and a decode ubatch's rows are memory reads. That is the arm to add. The memory apply's 0.38 ms has no plain cause in the code read this round, so it is left as it is.
 
 **The card read while the server is idle** (`LLAMA_ELASTIC_IDLE_GUARD`, on unless =0). Until now the guard read the card only at batches. Another program that took memory between two requests was met by the next request's first allocations, on a card already short. The server's queue loop wakes every second while it waits. On each wake it now calls `llama_elastic_idle`, which runs the guard a prompt batch runs and finishes a regrow left pending. Lines: `llama_elastic: idle guard: ON (a reading every second ...)` and `llama_elastic: idle guard: N readings, M gave back, K took back`. It is not yet run on the card.
+The steal arm's first run (`GGML_CUDA_CARD_TEST_STEAL=768@2000`) ended a request in "Compute error" (a 3.4 MiB
+device allocation refused) and then aborted on a 212 MiB pool growth, both outside a graph, with about 3,500 cache slots
+held. The cause: the switch reached only the gate's reader (`ggml_cuda_device_memory_raw`), not the device's
+`get_memory`, which llama's guard, room hook and settle read; they saw the 768 MiB the gate refused, so the hook gave
+nothing, the guard never ran below its margin and the settle mapped the cache until the gate's 0 MiB. The switch now
+reaches both readers, as memory another program took does. And a refusal outside a graph no longer stands on the
+hook's first answer: `ggml_cuda_card_take` calls the room hook again with the card's own shortfall
+(`GGML_CUDA_ROOM_FORCE`), `make_room` gives that and the margin whatever `room()` reads (down to the cache's floor), and
+the card is asked once more, up to three times; one line an event, `alloc room: the card refused an allocation, N MiB
+short: the expert cache yields A -> B slots (M MiB)[, at its floor], F MiB free now`. Only a cache at its floor leaves
+the refusal (a failed request, or the pool's abort) standing.
 
 ### Round M: the decode step (2026-12-19 and 20)
 

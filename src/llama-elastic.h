@@ -57,6 +57,9 @@ constexpr int64_t LLAMA_ELASTIC_PROMPT_MARGIN_MIB = 256;
 // that moves by a few tens of MiB from making the cache give and take slots back and forth)
 constexpr int64_t LLAMA_ELASTIC_GUARD_EVERY      = 8; // decode calls between two reads (a read is one NVML query)
 constexpr int64_t LLAMA_ELASTIC_GUARD_HYST_MIB   = 256;
+// round M (the steal arm): the room hook's bytes with this bit are the card's shortfall after it refused an allocation
+// (ggml-cuda.cu's GGML_CUDA_ROOM_FORCE, the same bit): make_room gives it and the margin whatever room() says
+constexpr size_t  LLAMA_ELASTIC_ROOM_FORCE       = (size_t) 1 << 63;
 
 // the backend's elastic buffers (ggml_backend_reg_get_proc_address), null when its device has none
 struct llama_elastic_api {
