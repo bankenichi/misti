@@ -1269,6 +1269,12 @@ extern "C" {
     // (LLAMA_ELASTIC_GUARD=0 turns the guard off) [EXPERIMENTAL]
     LLAMA_API bool llama_vram_settle_final(struct llama_context * ctx, struct llama_context * ctx_other);
 
+    // the card read while a server waits for work (fork, round M): the guard a prompt batch runs (below the margin the
+    // MoE cache gives slots back; after such a yield, past the hysteresis, it takes them again), and a prompt's regrow
+    // still in slices is finished. Call between batches, on the thread that decodes; nothing without an elastic KV or
+    // before llama_vram_settle_final [EXPERIMENTAL]
+    LLAMA_API void llama_elastic_idle(struct llama_context * ctx);
+
     // elastic KV: the bytes a batch reaching n_positions positions would take from the MoE cache (the KV's grow past the
     // free VRAM above the reserve); 0 when no grow is due, the room covers it or there is no elastic KV (Basalt's
     // slot_room_wanted) [EXPERIMENTAL]

@@ -2042,6 +2042,15 @@ private:
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
         });
+        // fork (round M): the card read while the server waits for work, every second (llama_elastic_idle: the elastic
+        // guard; nothing without an elastic KV). LLAMA_ELASTIC_IDLE_GUARD=0 turns it off
+        if (const char * e = getenv("LLAMA_ELASTIC_IDLE_GUARD"); e == nullptr || atoi(e) != 0) {
+            queue_tasks.on_idle([this]() {
+                if (!sleeping && ctx_tgt != nullptr) {
+                    llama_elastic_idle(ctx_tgt);
+                }
+            });
+        }
 
         metrics.init();
 

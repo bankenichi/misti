@@ -108,6 +108,8 @@ struct llama_context {
     bool elastic_settle();
     // the card's budget: see llama_vram_settle_final
     bool vram_settle_final(llama_context * other);
+    // fork (round M): the card read while the server is idle, see llama_elastic_idle
+    void elastic_idle();
     // fork (round M, LLAMA_ELASTIC_ALLOC_ROOM): the room hook's set-up and a prompt ubatch's pool growth before its graph
     void alloc_room_init();
     void alloc_room_pool(uint32_t n_tokens);

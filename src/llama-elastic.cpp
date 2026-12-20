@@ -496,26 +496,7 @@ bool llama_elastic_kv::guard(bool force, std::string & e) {
         return true;
     }
     guard_calls = 0;
-    // what the card let through inside graphs since the last check came out of the margin: the margin covers that
-    // much from now on, and falls back a step after a while without any
-    if (in_graph != nullptr) {
-        const int64_t got = (int64_t) in_graph();
-        if (got > 0) {
-            in_graph_bytes += got;
-            in_graph_most   = std::max(in_graph_most, got);
-            quiet_checks    = 0;
-            const int64_t want = std::min<int64_t>(got + (64ll << 20), 1024ll << 20);
-            if (want > reserve) {
-                LLAMA_ELASTIC_LOG("guard: %lld MiB were allocated inside graphs since the last check: the margin kept free "
-                    "on the card goes %lld -> %lld MiB\n", (long long) (got >> 20), (long long) (reserve >> 20),
-                    (long long) (want >> 20));
-                reserve = want;
-            }
-        } else if (reserve > margin_base && ++quiet_checks >= 64) {
-            quiet_checks = 0;
-            reserve = std::max(margin_base, reserve - (32ll << 20));
-        }
-    }
+    read_in_graph();
     const int64_t r = room();
     const int64_t g = (int64_t) std::max<size_t>(gran, 1);
     if (r < 0) {
@@ -545,6 +526,35 @@ bool llama_elastic_kv::guard(bool force, std::string & e) {
             (long long) ((room() + reserve + extra) >> 20), ms);
         return true;
     }
+    return guard_regrow(r, e);
+}
+
+void llama_elastic_kv::read_in_graph() {
+    // what the card let through inside graphs since the last check came out of the margin: the margin covers that
+    // much from now on, and falls back a step after a while without any
+    if (in_graph != nullptr) {
+        const int64_t got = (int64_t) in_graph();
+        if (got > 0) {
+            in_graph_bytes += got;
+            in_graph_most   = std::max(in_graph_most, got);
+            quiet_checks    = 0;
+            const int64_t want = std::min<int64_t>(got + (64ll << 20), 1024ll << 20);
+            if (want > reserve) {
+                LLAMA_ELASTIC_LOG("guard: %lld MiB were allocated inside graphs since the last check: the margin kept free "
+                    "on the card goes %lld -> %lld MiB\n", (long long) (got >> 20), (long long) (reserve >> 20),
+                    (long long) (want >> 20));
+                reserve = want;
+            }
+        } else if (reserve > margin_base && ++quiet_checks >= 64) {
+            quiet_checks = 0;
+            reserve = std::max(margin_base, reserve - (32ll << 20));
+        }
+    }
+}
+
+// the guard's regrow (a prompt batch's reading, or a decode call's with LLAMA_ELASTIC_DECODE_SLICES=0): the whole room
+// in map_room's passes
+bool llama_elastic_kv::guard_regrow(int64_t r, std::string & e) {
     guard_short = false;
     // the room is back: only after the guard gave slots, and once it is past the hysteresis
     if (owed && !hold && r >= (LLAMA_ELASTIC_GUARD_HYST_MIB << 20) &&
@@ -578,6 +588,160 @@ bool llama_elastic_kv::guard(bool force, std::string & e) {
             "%lld slots (%.0f MiB) back%s, in %.1f ms\n", (long long) ((r + reserve + extra) >> 20), (long long) (r >> 20),
             (long long) ((reserve + extra) >> 20), (long long) before, (long long) grown,
             ((int64_t) cache->elastic_mapped() - mapped)/1048576.0, gave, ms);
+    }
+    return true;
+}
+
+// fork (round M, decode speed): the guard on a decode call. The 512k job's decode steps (2026-12-20, fit_stack) spent
+// 1.39 ms a call in it on average and 312 ms once: the prompt's whole regrow on the first decode call (map_room: up to
+// 8 passes, 5 ms waits between them, a refill each) and, near the margin, give_to_reserve's cuts of 2 to 20 MiB with
+// 5 ms re-reads (9 to 19 ms each). Here a call is a read (one NVML query, every LLAMA_ELASTIC_GUARD_EVERY calls when
+// nothing is pending), one cut, or one slice; the re-read a cut or a slice needs is the next call's, a decode step
+// later (the step's own work has landed then, and the driver's reading with it), never a wait on this one
+bool llama_elastic_kv::decode_guard(std::string & e) {
+    if (!decode_slices) {
+        return guard(false, e);
+    }
+    const elastic_busy moving(busy);
+    if (!settled || cache == nullptr || !cache->elastic()) {
+        return true;
+    }
+    if (!regrow_due && !recheck && ++guard_calls < LLAMA_ELASTIC_GUARD_EVERY) {
+        return true;
+    }
+    guard_calls = 0;
+    recheck     = false;
+    read_in_graph();
+    const int64_t r = room();
+    const int64_t g = (int64_t) std::max<size_t>(gran, 1);
+    if (r < 0) {
+        // the reserve first: one cut by the shortfall and the slack (a desktop that creeps by a few MiB takes a cut
+        // every few hundred calls, not every 8), read again at the next call
+        const int64_t mapped = (int64_t) cache->elastic_mapped();
+        const int64_t cfloor = std::min<int64_t>(cache->elastic_floor(), cache->elastic_slots());
+        int64_t keep = std::max<int64_t>(mapped - (-r + decode_slack + g - 1)/g*g, mapped - g*cache_spare_granules());
+        const int64_t cand = cache->elastic_seg_start_below(keep + 1);
+        if (cand >= 0 && cand < keep && cache->elastic_slots_after_shrink(cand) >= cfloor) {
+            keep = cand;
+        }
+        if (keep >= mapped) {
+            if (!guard_short) {
+                LLAMA_ELASTIC_LOG("guard: the card: %lld MiB free, %lld MiB below the %lld MiB margin, and the expert cache is "
+                    "at its floor (%lld slots): nothing left to give\n", (long long) ((r + reserve + extra) >> 20),
+                    (long long) (-r >> 20), (long long) ((reserve + extra) >> 20), (long long) cache->elastic_live());
+                guard_short = true;
+            }
+            return true;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const int64_t before = cache->elastic_live();
+        if (drain) {
+            drain();
+        }
+        if (!cache->elastic_shrink(keep, e)) {
+            return false;
+        }
+        n_guard_yields++;
+        n_decode_yields++;
+        owed       = true;
+        recheck    = true;
+        regrow_due = false; // the room the slices were taking is gone; the guard's hysteresis decides when it is back
+        if (regrow_n > 0 && regrow_prompt) {
+            std::fprintf(stderr, "regrow: after the prompt the expert cache takes %lld -> %lld slots back (in %d slices, "
+                "%.1f ms in all, ended by a cut)\n", (long long) regrow_live0, (long long) before, regrow_n, regrow_ms);
+            std::fflush(stderr);
+        }
+        regrow_live0 = -1;
+        regrow_n     = 0;
+        regrow_ms    = 0.0;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ms_moves += ms;
+        decode_yield_max_ms = std::max(decode_yield_max_ms, ms);
+        LLAMA_ELASTIC_LOG("guard: the card: %lld MiB free, below the %lld MiB margin: the expert cache yields %lld -> %lld slots "
+            "(%.0f MiB) on a decode call, %lld MiB more than the shortfall, in %.1f ms (read again at the next call)\n",
+            (long long) ((r + reserve + extra) >> 20), (long long) ((reserve + extra) >> 20), (long long) before,
+            (long long) cache->elastic_live(), (mapped - (int64_t) cache->elastic_mapped())/1048576.0,
+            (long long) (decode_slack >> 20), ms);
+        return true;
+    }
+    guard_short = false;
+    if (!regrow_due && owed && !hold && r >= (LLAMA_ELASTIC_GUARD_HYST_MIB << 20)) {
+        regrow_due    = true; // the room is back past the hysteresis after a yield: the slices take it
+        regrow_prompt = false;
+    }
+    const int64_t full   = (int64_t) cache->elastic_full();
+    const int64_t mapped = (int64_t) cache->elastic_mapped();
+    if (!regrow_due) {
+        return true;
+    }
+    auto finish = [&]() {
+        if (regrow_n > 0 && regrow_live0 >= 0) {
+            if (regrow_prompt) {
+                std::fprintf(stderr, "regrow: after the prompt the expert cache takes %lld -> %lld slots back (in %d slices "
+                    "of at most %lld MiB over the decode calls, %.1f ms in all)\n", (long long) regrow_live0,
+                    (long long) cache->elastic_live(), regrow_n, (long long) (slice_bytes >> 20), regrow_ms);
+                std::fflush(stderr);
+            } else {
+                n_guard_regrows++;
+                LLAMA_ELASTIC_LOG("guard: the card: %lld MiB free, %lld MiB above the %lld MiB margin: the expert cache takes "
+                    "%lld -> %lld slots back (in %d slices over the decode calls, %.1f ms in all)\n",
+                    (long long) ((r + reserve + extra) >> 20), (long long) (r >> 20), (long long) ((reserve + extra) >> 20),
+                    (long long) regrow_live0, (long long) cache->elastic_live(), regrow_n, regrow_ms);
+            }
+            owed = false;
+        }
+        regrow_due   = false;
+        regrow_live0 = -1;
+        regrow_n     = 0;
+        regrow_ms    = 0.0;
+    };
+    if (hold || mapped >= full) {
+        finish();
+        return true;
+    }
+    if (mapped_recently()) {
+        recheck = true; // the KV mapped within 15 ms: the reading may not show it yet
+        return true;
+    }
+#if defined(_WIN32)
+    const int64_t cushion = 64ll << 20; // as map_room's, against the paging driver's jitter
+#else
+    const int64_t cushion = 0;
+#endif
+    const int64_t least = std::max<int64_t>((int64_t) gran, 32ll << 20);
+    const int64_t avail = r - cushion;
+    if (avail < least) {
+        finish(); // the room above the margin is used (as map_room's last pass)
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (regrow_live0 < 0) {
+        regrow_live0 = cache->elastic_live();
+    }
+    const int64_t pass = avail - avail/4; // map_room's 3/4: what a slice's refill takes beyond its bytes stays out of the margin
+    if (!cache->elastic_grow((size_t) (mapped + std::min(pass, slice_bytes)), e)) {
+        return false;
+    }
+    if ((int64_t) cache->elastic_mapped() <= mapped && pass > slice_bytes) {
+        // the next segment is longer than a slice (the arena's head segments): it goes whole, as a regrow's pass did
+        if (!cache->elastic_grow((size_t) (mapped + pass), e)) {
+            return false;
+        }
+    }
+    if ((int64_t) cache->elastic_mapped() <= mapped) {
+        finish(); // no whole segment fits the room
+        return true;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    n_slices++;
+    slices_bytes += (int64_t) cache->elastic_mapped() - mapped;
+    slice_max_ms  = std::max(slice_max_ms, ms);
+    ms_moves     += ms;
+    regrow_ms    += ms;
+    regrow_n++;
+    recheck = true; // the refill's allocations show at the next call's reading; a cut there if they took the margin
+    if ((int64_t) cache->elastic_mapped() >= full) {
+        finish();
     }
     return true;
 }
@@ -731,4 +895,13 @@ void llama_elastic_kv::log_stats() const {
         (unsigned long long) n_yields, (unsigned long long) n_guard_yields, (unsigned long long) n_guard_regrows,
         (unsigned long long) n_room_calls, (unsigned long long) n_room_yields, room_given/1048576.0, (long long) peak_cells,
         ms_moves, (long long) (in_graph_bytes >> 20), (long long) (in_graph_most >> 20), (long long) ((reserve + extra) >> 20));
+    if (decode_slices) {
+        LLAMA_ELASTIC_LOG("llama_elastic_kv: decode calls (LLAMA_ELASTIC_DECODE_SLICES): %llu slices taken back (%.0f MiB, "
+            "the longest %.1f ms), %llu one-cut yields (the longest %.1f ms)\n", (unsigned long long) n_slices,
+            slices_bytes/1048576.0, slice_max_ms, (unsigned long long) n_decode_yields, decode_yield_max_ms);
+    }
+    if (n_idle > 0) {
+        LLAMA_ELASTIC_LOG("llama_elastic: idle guard: %llu readings, %llu gave back, %llu took back\n",
+            (unsigned long long) n_idle, (unsigned long long) n_idle_yields, (unsigned long long) n_idle_regrows);
+    }
 }
