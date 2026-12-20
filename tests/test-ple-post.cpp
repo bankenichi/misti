@@ -4,6 +4,9 @@
 // normalized rows, the dilated conv over the state and the rows with taps 9, 6, 3 tokens back and this one, SiLU, the
 // residual), with eps 1e-6 (Basalt's). Also the rows the graph's conv-state store reads: the state, then the
 // normalized rows, token-fastest. Chunks longer and shorter than the history, both of Basalt's hidden sizes.
+// The replay form (a drafter's rs_replay, build_ple): the state is the window after the kept tokens, gathered
+// channels first from the [window | pending] row and transposed, and the store's columns are read back through
+// the transposed view build_ple copies into the row; both checked against the generic [window | x] columns.
 // Written by an AI agent (Claude Opus 5.5).
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -17,7 +20,7 @@
 
 namespace {
 
-bool run_case(int64_t N, int64_t T, uint32_t seed) {
+bool run_case(int64_t N, int64_t T, uint32_t seed, int64_t n_rs = 0) {
     const int64_t H = 4, D = H*N, HIST = 9;
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> u(-1.0f, 1.0f);
@@ -37,6 +40,21 @@ bool run_case(int64_t N, int64_t T, uint32_t seed) {
     ggml_tensor * t_hid = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, N, H, T);
     ggml_tensor * t_val = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, T);
     ggml_tensor * t_st  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, HIST*D, 1);
+    // replay: a row of HIST + n_rs + 1 columns channels first, the window at columns k0 .. k0 + 8
+    const int64_t n_rows = HIST + n_rs + 1, k0 = n_rs > 0 ? (int64_t) (seed % (uint32_t) (n_rs + 2)) : 0;
+    std::vector<float> hr(n_rs > 0 ? D*n_rows : 0);
+    fill(hr);
+    ggml_tensor * t_hr  = n_rs > 0 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D*n_rows, 1) : nullptr;
+    ggml_tensor * t_win = n_rs > 0 ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, HIST) : nullptr;
+    if (n_rs > 0) {
+        memcpy(t_hr->data, hr.data(), ggml_nbytes(t_hr));
+        for (int64_t r = 0; r < HIST; ++r) {
+            ((int32_t *) t_win->data)[r] = (int32_t) (k0 + r);
+            for (int64_t c = 0; c < D; ++c) {
+                st[c*HIST + r] = hr[(k0 + r)*D + c]; // the window in Basalt's layout, for the reference
+            }
+        }
+    }
     ggml_tensor * t_gk  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, H);
     ggml_tensor * t_gq  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, H);
     ggml_tensor * t_gc  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, H);
@@ -49,11 +67,25 @@ bool run_case(int64_t N, int64_t T, uint32_t seed) {
     memcpy(t_gq->data,  gq.data(),  ggml_nbytes(t_gq));
     memcpy(t_gc->data,  gc.data(),  ggml_nbytes(t_gc));
     memcpy(t_w->data,   w16.data(), ggml_nbytes(t_w));
-    ggml_tensor * args[] = { t_key, t_hid, t_val, t_st, t_gk, t_gq, t_gc, t_w };
+    ggml_tensor * state = t_st;
+    if (n_rs > 0) { // as build_ple builds it
+        ggml_tensor * hist = ggml_reshape_3d(ctx, t_hr, D, n_rows, 1);
+        ggml_tensor * win  = ggml_reshape_2d(ctx, ggml_get_rows(ctx, hist, t_win), D, HIST);
+        state = ggml_cont(ctx, ggml_transpose(ctx, win));
+    }
+    ggml_tensor * args[] = { t_key, t_hid, t_val, state, t_gk, t_gq, t_gc, t_w };
     ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, D, 2*T + HIST, 1, 1, args, 8, nullptr, GGML_N_TASKS_MAX,
             const_cast<char *>("ggml_internal_ple_post"));
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
+    const size_t fs = sizeof(float);
+    const int64_t n_dst = T >= 2 && T <= n_rs + 1 ? HIST + T : HIST;
+    ggml_tensor * stored = nullptr;
+    if (n_rs > 0) { // build_ple's replay store: the last n_dst columns through the transposed view
+        ggml_tensor * rows = ggml_view_2d(ctx, out, n_dst, D, (HIST + T)*fs, T*D*fs + (HIST + T - n_dst)*fs);
+        stored = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_dst);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_transpose(ctx, rows), stored));
+    }
     ggml_graph_compute_with_ctx(ctx, gf, 4);
     const float * o = (const float *) out->data;
 
@@ -98,10 +130,30 @@ bool run_case(int64_t N, int64_t T, uint32_t seed) {
             ref_p += e*e;
         }
     }
+    double err_s = 0, ref_s = 0;
+    // fork (round M, the drafter's replay rows): the store bit for bit. Its window columns must be the cache's own bits
+    // (what the generic get_rows of the window gives), its x columns the bits of the op's normalized rows (the store is a
+    // copy through the transposed view, no arithmetic)
+    int64_t n_bits_diff = 0;
+    if (stored != nullptr) { // the generic store: columns HIST + T - n_dst .. of [window | x], channels first
+        const float * sd = (const float *) stored->data;
+        for (int64_t j = 0; j < n_dst; ++j) {
+            const int64_t r = HIST + T - n_dst + j;
+            for (int64_t c = 0; c < D; ++c) {
+                const double e = r < HIST ? st[c*HIST + r] : normed[(r - HIST)*D + c];
+                err_s += (sd[j*D + c] - e)*(sd[j*D + c] - e);
+                ref_s += e*e;
+                const float eb = r < HIST ? hr[(k0 + r)*D + c] : o[D*T + c*W + r];
+                n_bits_diff += memcmp(&sd[j*D + c], &eb, sizeof(float)) != 0;
+            }
+        }
+    }
     ggml_free(ctx);
-    const double nh = err_h/ref_h, np = err_p/ref_p;
-    const bool ok = nh < 1e-10 && np < 1e-10;
-    printf("n_embd %lld, %lld tokens: streams nmse %.3g, store rows nmse %.3g: %s\n", (long long) N, (long long) T, nh, np,
+    const double nh = err_h/ref_h, np = err_p/ref_p, ns = stored != nullptr ? err_s/ref_s : 0.0;
+    const bool ok = nh < 1e-10 && np < 1e-10 && ns < 1e-10 && n_bits_diff == 0;
+    printf("n_embd %lld, %lld tokens, replay rows %lld: streams nmse %.3g, store rows nmse %.3g, replay store nmse %.3g, "
+           "replay store values not bit-equal %lld: %s\n",
+           (long long) N, (long long) T, (long long) (n_rs > 0 ? n_rows : 0), nh, np, ns, (long long) n_bits_diff,
            ok ? "OK" : "FAIL");
     return ok;
 }
@@ -113,6 +165,10 @@ int main() {
     ok = run_case(2048, 40, 1u) && ok;
     ok = run_case(2048, 5, 2u) && ok;
     ok = run_case(2560, 21, 3u) && ok;
+    // replay (16 drafted tokens: a row of 26 columns): a prompt chunk, the 17-token chunk that keeps its columns
+    ok = run_case(2048, 40, 5u, 16) && ok;
+    ok = run_case(2048, 17, 7u, 16) && ok;
+    ok = run_case(2560, 33, 9u, 16) && ok;
     printf("test-ple-post: %s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
 }
