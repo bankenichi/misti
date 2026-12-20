@@ -1,0 +1,65 @@
+{
+  "_comment": "Copy this file outside the repository, fill in the <...> paths, and run: python -I misti.py --config <your copy>. Keys: server_dir holds llama-server; server_exe (optional, a list) overrides the executable; vars fill <NAME> placeholders in args; <RESERVE> and <PORT> come from the launch form.",
+  "server_dir": "<SERVER_DIR>",
+  "path_prepend": ["<CUDA_BIN_X64>", "<CUDA_BIN>"],
+  "log_dir": "<LOG_DIR>",
+  "model_alias": "Qwen4-35B-A3B",
+  "total_ctx": 524288,
+  "min_orchestrator_ctx": 131072,
+  "stop_timeout_s": 20,
+  "vars": {
+    "PACK": "<MODEL.basalt>",
+    "PROFILE": "<PROFILE.prof>",
+    "CVEC": "<CONTROL_VECTOR.gguf>"
+  },
+  "base_args": [
+    "-m", "<PACK>", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "-ngl", "99", "-fit", "off",
+    "-b", "16384", "-ub", "4096", "--moe-host-op", "--moe-cache-profile", "<PROFILE>",
+    "-ot", "blk\\.([0-9]|[1-3][0-9])\\.ffn_(gate|up|down)_exps\\.weight=CPU",
+    "-bs", "-c", "524288", "--kv-elastic", "--moe-cache-mib", "12000",
+    "--vram-reserve-mib", "<RESERVE>",
+    "--control-vector-scaled", "<CVEC>:1.0", "--control-vector-layer-range", "1", "39",
+    "--cvec-mode", "project", "--moe-stream", "--spec-draft-n-ubatch", "512", "--prompt-warmup",
+    "--host", "127.0.0.1", "--port", "<PORT>", "--alias", "Qwen4-35B-A3B", "--metrics"
+  ],
+  "env": {
+    "LLAMA_QSA_IDS": "1",
+    "LLAMA_SHAPE_GRAPHS": "draft,verify",
+    "LLAMA_PROMPT_LEND": "1",
+    "LLAMA_PLE_AHEAD": "1",
+    "LLAMA_ELASTIC_KV_SLOTS": "1",
+    "LLAMA_MOE_CACHE_LOAN_REFILL": "1",
+    "LLAMA_QSA_SELECT": "1",
+    "LLAMA_DECODE_KV_GRID": "4096",
+    "LLAMA_SERVER_KEEP_SAMPLER": "1",
+    "GGML_CUDA_BASALT_ON": "q8prompt,hcprompt,qsarows,pleprompt,qsadec"
+  },
+  "drafters": {
+    "dflash2": {
+      "label": "DFlash2 (from the pack)",
+      "args": ["--spec-type", "draft-dflash2", "-md", "<PACK>#dflash2", "-ngld", "99",
+               "-ctkd", "q8_0", "-ctvd", "q8_0", "--spec-draft-n-max", "7", "--spec-draft-n-min", "0",
+               "--spec-draft-ctx-rows", "--spec-draft-tap-rows", "--spec-draft-cumulative"]
+    },
+    "mtp": {
+      "label": "MTP",
+      "args": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--spec-draft-n-min", "0"]
+    },
+    "none": {"label": "none", "args": []}
+  },
+  "defaults": {"reserve_mib": 1024, "port": 8080, "drafter": "dflash2"},
+  "presets": {
+    "solo-512k": {
+      "label": "Solo 512k",
+      "kind": "solo",
+      "description": "One slot with the whole 524,288-token context."
+    },
+    "multistream": {
+      "label": "Multistream",
+      "kind": "multistream",
+      "description": "Several slots sharing one unified context pool; slot 0 is the orchestrator.",
+      "slot_choices": [4, 5, 6],
+      "subagent_ctx_choices": [65536, 131072]
+    }
+  }
+}
