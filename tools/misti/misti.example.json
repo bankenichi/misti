@@ -32,7 +32,7 @@
     "LLAMA_QSA_SELECT": "1",
     "LLAMA_DECODE_KV_GRID": "4096",
     "LLAMA_SERVER_KEEP_SAMPLER": "1",
-    "GGML_CUDA_BASALT_ON": "q8prompt,hcprompt,qsarows,pleprompt,gdnreplay,qsadec"
+    "GGML_CUDA_BASALT_ON": "q8prompt,hcprompt,qsarows,pleprompt,gdnreplay,gdnreplaycut,qsadec"
   },
   "drafters": {
     "dflash2": {

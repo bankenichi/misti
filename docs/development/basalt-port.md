@@ -3625,6 +3625,54 @@ convolution's im2col 3.0 %. The reference engine keeps the small rows inside its
 - The idle guard reads the card once a second without a request; its counter is in the last job's log, its
   behaviour under a program that grows while the server idles was not provoked.
 
+### Round M, the last switches and the baselines (2026-12-20)
+
+One job on build 6a2a01a2c (512k context, 1,024 MiB reserve, one launch an arm, the same four requests). The first
+row is the launcher's defaults before this job; each next row adds one opt-in; "every opt-in" adds all of them at
+once; the baseline is the same build and pack with no port switch and no drafter. Two launches of the same
+configuration differ by about 10 tok/s after the 150k read and by up to 50 tok/s on the turn (see above), so only
+the read columns resolve differences of this size.
+
+| configuration | 150k read s | decode after it | accepted | shallow | turn | 13k read s | min free MiB |
+|---|---|---|---|---|---|---|---|
+| reference engine (stored) | 9.0 | 281.9 | - | 295.0 | 409.8 | 1.08 | 1037 |
+| baseline: no port switch, no drafter | 49.7 | 90.0 | - | 128.6 | 87.0 | 12.00 | 1225 |
+| launcher defaults (before this job) | 18.0 | 120.3 | 63 % | 146.8 | 209.9 | 2.10 | 1153 |
+| + `gdnreplaycut` | 16.7 | 130.7 | 70 % | 144.5 | 222.5 | 1.94 | 1153 |
+| + `shexpadd` | 17.6 | 132.6 | 69 % | 148.0 | 227.6 | 2.00 | 1153 |
+| + `LLAMA_ELASTIC_SLICE_WHOLE=0` | 17.7 | 134.3 | 74 % | 142.5 | 206.2 | 2.02 | 1153 |
+| + `LLAMA_GDN_BASALT=1` (build 6d1b06c8c) | 17.5 | 125.1 | 70 % | 137.8 | 193.9 | 2.20 | 1151 |
+| every opt-in at once | 17.9 | 127.2 | 66 % | 155.1 | 206.5 | 2.46 | 1155 |
+
+Every opt-in at once is `gdnreplaycut`, `shexpadd`, `LLAMA_GDN_BASALT=1`, `LLAMA_QSA_SELECT_DEC=1`,
+`LLAMA_QSA_POOLED_STORE=1`, `LLAMA_ELASTIC_GRAPH_GUARD=1` and `LLAMA_ELASTIC_SLICE_WHOLE=0`. All four requests
+answered in every arm and no arm went under the reserve. The 350k request was not part of this job; the selection
+and pooled-store pair lost it in an earlier job.
+
+- **`gdnreplaycut`** (with `gdnreplay`: the generic convolution and norm nodes run on the stored tokens only). 512
+  uses, the same count as `gdnreplay`. The 150k read goes from 18.0 to 16.7 s and the 13k read from 2.10 to 1.94 s.
+  It is in the launcher's defaults from this job on. That it leaves the tokens unchanged is its implementer's
+  statement; it has no KLD row (the perplexity tool does not take the replay graph).
+- **`shexpadd`** (the shared expert's gate multiply and the add after it as one kernel, bit for bit the two nodes).
+  1,024 uses. The read is 0.4 s shorter than the defaults' in this job, the same size as the difference between two
+  launches of the defaults; opt-in.
+- **`LLAMA_ELASTIC_SLICE_WHOLE=0`** (a head segment larger than a slice waits for the idle guard). Engaged; no
+  difference outside two launches' spread; opt-in.
+- **`LLAMA_GDN_BASALT=1`** (the reference engine's fused GDN decode window, existing row V1, now with a use
+  counter). With it the prompt's replay kernel is not used (`gdnreplay` 0 uses), the read is 17.5 s, and the decode
+  columns are inside two launches' spread. KLD at `-ub 16`: 0.019160 +- 0.000622 against the 0.019 floor. Opt-in.
+- **Every opt-in at once** is not faster than the defaults with `gdnreplaycut`: `LLAMA_GDN_BASALT` takes the
+  replay kernel and its cut away (no `gdnreplay` use in that arm; the window counted 2,048 uses), and the 13k read
+  is 2.46 s.
+- **Against the baseline** the defaults with `gdnreplaycut` read 150k tokens 3.0 times as fast (16.7 against
+  49.7 s) and 13k tokens 6.2 times as fast, decode 1.45 times as fast after the 150k read and 2.6 times as fast on
+  the turn. The reference engine is still 1.9 times as fast on the 150k read and about 2.2 times on the decode after
+  it.
+
+Not ported, each with the reference's files named in this document or in the branch's commit messages: its
+persistent `mid_chain` decode kernel, and `HcCombine` (the HC post folded into the next layer's HC read, 2.7 % of
+the prompt read).
+
 ## Not yet ported
 
 - **Round B:** the adaptive tier with heat swaps and its bus budget (the card budget and the elastic KV are in, see

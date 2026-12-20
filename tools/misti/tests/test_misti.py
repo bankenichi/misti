@@ -108,7 +108,7 @@ class MistiTest(unittest.TestCase):
         self.assertNotIn("-kvu", a)
         self.assertEqual(a[a.index("-md") + 1], "model.basalt#dflash2")
         self.assertEqual(a[a.index("--vram-reserve-mib") + 1], "1024")
-        self.assertEqual(spec["env"]["GGML_CUDA_BASALT_ON"], "q8prompt,hcprompt,qsarows,pleprompt,gdnreplay,qsadec")
+        self.assertEqual(spec["env"]["GGML_CUDA_BASALT_ON"], "q8prompt,hcprompt,qsarows,pleprompt,gdnreplay,gdnreplaycut,qsadec")
 
     def test_metrics_parse(self):
         m = misti.parse_metrics("# HELP x\nllamacpp:tokens_predicted_total 42\nllamacpp:n_decode_total{a=\"b\"} 3\n")
