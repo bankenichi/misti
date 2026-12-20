@@ -5734,8 +5734,21 @@ ggml_cgraph * llama_context::graph_reserve(
         }
     } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
         GGML_ASSERT(!sizes);
-        LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
-        return nullptr;
+        // fork (round M, the 512k job): a reserve the card refused asks the expert cache for all it can give (down to
+        // its floor), once, and runs again: only a request that does not fit with the cache yielded whole fails, never
+        // one that met the cache a moment after it took its room back (the guard maps the slots back later)
+        bool again = false;
+        if (elastic_kv) {
+            std::string err;
+            if (!elastic_kv->give_all("compute buffers the card refused", err)) {
+                LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+            }
+            again = elastic_kv->n_give_all_runs > 0 && elastic_kv->give_all_last > 0;
+        }
+        if (!again || !ggml_backend_sched_reserve(sched.get(), gf)) {
+            LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
+            return nullptr;
+        }
     }
 
     return gf;
@@ -7530,8 +7543,10 @@ void llama_alloc_room::report() const {
 }
 
 void llama_context::alloc_room_init() {
+    // on by default since round M's 512k job (2026-12-20): without it a prompt's compute buffers, reserved after the
+    // guard gave the cache its room back, found the card short and the request failed; LLAMA_ELASTIC_ALLOC_ROOM=0 is off
     const char * env = getenv("LLAMA_ELASTIC_ALLOC_ROOM");
-    const bool want = env != nullptr && atoi(env) != 0;
+    const bool want = env == nullptr || atoi(env) != 0;
     if (!elastic_kv || elastic_kv->dev == nullptr) {
         return;
     }

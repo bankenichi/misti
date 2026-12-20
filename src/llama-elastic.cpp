@@ -612,6 +612,43 @@ bool llama_elastic_kv::make_room(size_t bytes, std::string & e) {
     return true;
 }
 
+bool llama_elastic_kv::give_all(const char * why, std::string & e) {
+    give_all_last = 0;
+    if (busy > 0 || !settled || cache == nullptr || !cache->elastic()) {
+        return true;
+    }
+    const elastic_busy moving(busy);
+    n_give_all_runs++;
+    const int64_t n = cache_spare_granules();
+    if (n <= 0) {
+        LLAMA_ELASTIC_LOG("alloc room: %s: the expert cache is at its floor (%lld slots): nothing left to give\n", why,
+            (long long) cache->elastic_live());
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (drain) {
+        drain();
+    }
+    const int64_t g      = (int64_t) std::max<size_t>(gran, 1);
+    const int64_t before = cache->elastic_live();
+    const int64_t mapped = (int64_t) cache->elastic_mapped();
+    if (!cache->elastic_shrink(mapped - g*n, e)) {
+        return false;
+    }
+    give_all_last = mapped - (int64_t) cache->elastic_mapped();
+    if (give_all_last > 0) {
+        n_room_yields++;
+        room_given += give_all_last;
+        owed        = true;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ms_moves += ms;
+    LLAMA_ELASTIC_LOG("alloc room: %s: the expert cache yields %lld -> %lld slots (%.0f MiB) down to its floor, %lld MiB "
+        "of the card free now, and the allocation runs again, in %.1f ms\n", why, (long long) before,
+        (long long) cache->elastic_live(), give_all_last/1048576.0, (long long) ((room() + reserve + extra) >> 20), ms);
+    return true;
+}
+
 int64_t llama_elastic_kv::ceiling() const {
     // kv_ceiling_side: the free VRAM above the reserve, plus what the cache's segments down to its floor pay for
     int64_t spare = room();

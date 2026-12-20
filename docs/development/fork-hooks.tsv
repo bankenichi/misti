@@ -1051,3 +1051,6 @@ seldec	ggml/src/ggml-cuda/basalt-qsa-select.cu	(file)	bk::qsa_block_topk\(scores
 seldec	ggml/src/ggml-cuda/basalt-qsa-select.cu	(file)	\bbasalt_qsa_sel_dec_count\(	2	required	the use counter (qsaseldec)
 seldec	tests/test-qsa-select.cpp	(file)	a decode token past the top-k	1	required	the CPU reference at decode and verify windows against the brute force
 seldec	tests/test-backend-ops.cpp	(file)	new test_qsa_select\(9001, 0, 1\)	1	required	the card against the CPU at decode sizes
+alloc-room	src/llama-context.cpp	llama_context::alloc_room_init	env == nullptr \|\| atoi\(env\) != 0	1	required	round M (the 512k job): the fit's order is on by default; LLAMA_ELASTIC_ALLOC_ROOM=0 turns it off
+alloc-room	src/llama-context.cpp	llama_context::graph_reserve	\bgive_all\("compute buffers the card refused"	1	required	a reserve the card refused: the cache gives all it can above its floor and the reserve runs once more
+alloc-room	src/llama-elastic.cpp	(file)	^bool llama_elastic_kv::give_all\(	1	required	the cache's granules above its floor, owed back to the guard

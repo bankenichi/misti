@@ -203,6 +203,9 @@ struct llama_elastic_kv {
     int  busy      = 0;
     bool owed      = false;
     uint64_t n_room_calls = 0, n_room_yields = 0;
+    // give_all's runs and what its last run gave (bytes)
+    uint64_t n_give_all_runs = 0;
+    int64_t  give_all_last   = 0;
     int64_t  room_given   = 0;
 
     // the run-time guard's state (guard): how many decode calls since its last read, and whether it last found the card
@@ -267,6 +270,10 @@ struct llama_elastic_kv {
     // backend's room hook), the cache gives granules until the free memory less `bytes` is at the reserve, down to its
     // floor. One stderr line per allocation that took slots
     bool make_room(size_t bytes, std::string & err);
+    // fork (round M, the 512k job): an allocation the card refused (a scheduler's reserve of compute buffers): the
+    // cache gives every granule above its floor, so that the caller can try once more before it fails; the guard maps
+    // them back once the room is past its hysteresis (owed). One stderr line when it gave
+    bool give_all(const char * why, std::string & err);
     void log_stats() const;
     // Basalt's start line (log_elastic_kv_ceiling): the cells the KV can reach before the cache meets its floor
     int64_t ceiling() const;
