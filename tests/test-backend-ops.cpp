@@ -18673,6 +18673,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_select(1201, 0, 17));
     test_cases.emplace_back(new test_qsa_select(70001, 0, 33));
     test_cases.emplace_back(new test_qsa_select(150001, 0, 200));
+    // fork (round M, the decode step): decode and verify windows (CUDA: the FP32 scorer and qsa_block_topk, as Basalt's
+    // verifier calls them; the op LLAMA_QSA_SELECT_DEC builds)
+    test_cases.emplace_back(new test_qsa_select(9001, 0, 1));
+    test_cases.emplace_back(new test_qsa_select(70001, 0, 16));
+    test_cases.emplace_back(new test_qsa_select(3001, 8193, 1));
+    test_cases.emplace_back(new test_qsa_select(150001, 0, 4));
     test_cases.emplace_back(new test_qsa_select(3001, 1801, 24, true));
     // decode: one token per slice, non-f16 K/V take the vec kernel
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {

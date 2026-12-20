@@ -25,6 +25,9 @@ struct llama_cparams {
     bool     qsa_ids_sort   = false; // a test's ascending cell lists (LLAMA_QSA_IDS_SORT): the mask path's sum order
     // fork (round M): a prompt ubatch's QSA selection as one op on Basalt's kernels (ggml_qsa_select, LLAMA_QSA_SELECT)
     bool     qsa_select     = false;
+    // fork (round M, the decode step): a decode or verify window's QSA selection as the same op on the kernels Basalt's
+    // verifier runs (LLAMA_QSA_SELECT_DEC)
+    bool     qsa_select_dec = false;
     uint32_t n_outputs_max;   // max outputs supported by the context
     uint32_t n_outputs_max_per_seq;
     int32_t  n_threads;       // number of threads to use for generation

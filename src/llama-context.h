@@ -441,6 +441,16 @@ private:
     void qsa_select_count(uint32_t n_tokens, int32_t n_layers);
     void qsa_select_report(const char * when) const;
 
+    // fork (round M, the decode step, LLAMA_QSA_SELECT_DEC): a decode or verify window's QSA selection as the same op,
+    // its device check (once), off reason and use counter
+    bool        qsa_select_dec_resolved = false;
+    std::string qsa_select_dec_off;
+    int64_t     qsa_select_dec_ubatches = 0;
+    int64_t     qsa_select_dec_passes   = 0;
+    int64_t     qsa_select_dec_tokens   = 0;
+    void qsa_select_dec_count(uint32_t n_tokens, int32_t n_layers);
+    void qsa_select_dec_report(const char * when) const;
+
     // why the automatic flash attention check turned FA off for an op with an exact KV tail (for the --kv-tail error)
     std::string fa_tail_off_reason;
 

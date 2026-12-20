@@ -2973,9 +2973,9 @@ no hosted op: expected equal) and twice on the default placement (expected to di
 **The job.** The round's single 512k job (a local harness script, exit 6 when the script broke, 5 when a switch did
 not engage, 4 when a result is invalid, 0 when every arm held): the fit section's four arms unchanged; at the 512k
 daily configuration (a 150k read and decode at depth) the default, the QSA ids, the prompt-kernel stack, the decode
-switches alone and stacked (the grid, the kept sampler, both; `qsadec` alone), the full stack with a DFlash2 column and an MTP column;
+switches alone and stacked (the grid, the kept sampler, both; `qsadec` alone; the decode selection alone), the full stack with a DFlash2 column and an MTP column;
 two profile arms (op, host and step timing: the full stack's prompt read, and its decode at depth); the repeat check;
-KLD at 16k at `-ub 4096` and at a decode's ubatch (`-ub 16`, one 16k chunk: the default, the grid, the QSA ids, both, `qsadec`);
+KLD at 16k at `-ub 4096` and at a decode's ubatch (`-ub 16`, one 16k chunk: the default, the grid, the QSA ids, both, `qsadec`, the decode selection);
 greedy equality against the default. Every arm asserts its switches' lines and counters. Basalt's row is round L's.
 
 **Basalt's decode attention (`qsadec`).** `GGML_CUDA_BASALT_ON=qsadec` runs the cell-ids attention of a decode or
@@ -3007,14 +3007,30 @@ the attention's: at 150k the top-k 0.794 ms and the pooled keys' gather 0.582 ms
 growth of 0.165 ms (the table above). Basalt's verifier selects with `qsa_block_scores` (FP32) and `qsa_block_topk`
 (`qsa_select.cu`; its cluster form for calls of up to 16 queries), which the merged prompt branch's target
 `ggml-basalt-qsa-select` builds unchanged; that branch's op `GGML_OP_QSA_SELECT` (`LLAMA_QSA_SELECT`) is built for
-ubatches of 17 tokens a sequence or more, and a decode or verify window keeps the chain. The decode form is the next
-commit of this round. The gather stays: the fork's indexer cache keeps the pooled rows among the per-cell rows and the
+ubatches of 17 tokens a sequence or more. The decode form is its own switch, `LLAMA_QSA_SELECT_DEC=1` (opt-in,
+beside the prompt form's): a window of 16 tokens or fewer (under 17 a sequence; a window of several sequences with
+more keeps the chain) builds the same op, and its CUDA glue runs that call on the pair Basalt's verifier runs, as
+`decode/verify/record_qsa.cpp` calls them:
+`qsa_block_scores` in FP32 with no active-block bound and the identity skip, then `qsa_block_topk`, whose
+thread-block cluster form takes calls of up to 16 queries. It replaces the chain's pool mask, LIGHTNING_INDEXER,
+TOP_K and the gather of the picks' cells. It applies Basalt's rule, under which the worst kept block may give only
+its first cells (up to 3 cells more than the chain's 512 whole blocks), so its check is a KLD row (`kld16_seldec`), not
+a bit comparison. CPU checks (the card hidden): `test-qsa-select` 9 of 9, the four new decode and verify windows among them (the op's
+CPU reference equals a brute force of Basalt's rule and keeps every cell the chain keeps, at most 3 more);
+`test-backend-ops -b CPU -o QSA_SELECT` 10 of 10 (the CPU path only, nothing compared with the card); the pack on the
+CPU backend (`m_decode_check.py`, 96 tokens a request): with the KV grid the greedy tokens equal those without on all
+four requests, every line engaged; against the chain, r1 to r3 (under the top-k budget, where the op is not built)
+equal, and r4 (9,387 tokens) differs from its first token, since the server reads the prompt's last 4 tokens as a
+small window, which takes the op. Both r4 answers, read again with a cap of 200 tokens, are coherent and neither loops
+(the chain's lists the lens entries and runs to the cap; the op's names entry 8's subject, wind and time, slips on
+entry 19's figures for the change, and stops on its own at 93 tokens). That is no quality verdict; the KLD row gives
+one. The gather stays: the fork's indexer cache keeps the pooled rows among the per-cell rows and the
 op takes the pooled keys as one contiguous tensor, so the gather goes only with the pooled-only indexer cache
 (Basalt's layout), whose worth the 512k job's `kv_gap_150k` arm left unresolved (-1.7 %, within the spread).
 `indexer_append` (the new cells' pooled keys) does not grow with depth and is not ported.
 
-Not yet answered: what the grid, the kept sampler and `qsadec` save a step on the card, and whether the grid's
-and `qsadec`'s KLD at `-ub 16` stay at the floor.
+Not yet answered: what the grid, the kept sampler, `qsadec` and the decode selection save a step on the card, and
+whether the KLD at `-ub 16` of the grid, `qsadec` and the decode selection (Basalt's rule) stays at the floor.
 
 ### Round M: the prompt read's kernels (2026-12-20, built without the card)
 

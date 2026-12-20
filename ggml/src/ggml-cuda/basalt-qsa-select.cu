@@ -74,6 +74,28 @@ static void basalt_qsa_sel_count(int64_t n_q, int64_t n_win, int64_t n_bf16) {
     }
 }
 
+// round M, the decode step (LLAMA_QSA_SELECT_DEC): the uses on the pair Basalt's verifier runs, on their own line
+static std::atomic<unsigned long long> g_qsa_sel_dec_uses{0};
+static std::atomic<unsigned long long> g_qsa_sel_dec_queries{0};
+
+static void basalt_qsa_sel_dec_totals() {
+    fprintf(stderr, "ggml_cuda_basalt: qsaseldec: %llu uses in all (%llu queries)\n", g_qsa_sel_dec_uses.load(),
+        g_qsa_sel_dec_queries.load());
+    fflush(stderr);
+}
+
+static void basalt_qsa_sel_dec_count(int64_t n_q) {
+    static std::once_flag once;
+    std::call_once(once, [] { std::atexit(basalt_qsa_sel_dec_totals); });
+    const unsigned long long n = g_qsa_sel_dec_uses.fetch_add(1) + 1;
+    const unsigned long long q = g_qsa_sel_dec_queries.fetch_add((unsigned long long) n_q) + (unsigned long long) n_q;
+    if ((n & (n - 1)) == 0) {
+        fprintf(stderr, "ggml_cuda_basalt: qsaseldec: %llu uses (%llu queries) on the FP32 block scorer and "
+            "qsa_block_topk, as Basalt's verifier\n", n, q);
+        fflush(stderr);
+    }
+}
+
 // the token's pools p0 .. n_bid - 1 (the ubatch's numbering) and its tail: the entries up to the last that is a cell
 struct basalt_qsa_sel_query {
     int p0;
@@ -186,7 +208,8 @@ static void basalt_qsa_sel_announce(int device, bool on) {
     }
     if (on) {
         fprintf(stderr, "ggml_cuda_basalt: qsaselect ON on device %d: the QSA prompt selection (GGML_OP_QSA_SELECT) on "
-            "Basalt's BF16 block scorer and partitioned radix top-k (qsa_select.cu, qsa_topk_part.cu)\n", device);
+            "Basalt's BF16 block scorer and partitioned radix top-k (qsa_select.cu, qsa_topk_part.cu); a decode or verify "
+            "window's (LLAMA_QSA_SELECT_DEC) on the FP32 scorer and qsa_block_topk, as Basalt's verifier\n", device);
     } else {
         fprintf(stderr, "ggml_cuda_basalt: qsaselect OFF on device %d: %s\n", device,
             ggml_cuda_basalt_named_off("qsaselect") ? "GGML_CUDA_BASALT_OFF names it" :
@@ -255,6 +278,13 @@ void ggml_cuda_basalt_qsa_select(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (topk_bytes > k_qsa_sel_topk_bytes) {
         topk_bytes = std::max<uint64_t>(k_qsa_sel_topk_bytes, bk::qsa_block_topk_part_scratch_bytes(1, active));
     }
+    // round M, the decode step (LLAMA_QSA_SELECT_DEC): a decode or verify window (16 queries or fewer; a prompt ubatch
+    // has 17 a sequence or more) is one call of the pair Basalt's verifier runs: all its rows at once, no top-k scratch
+    const bool dec = n_tokens <= 16;
+    if (dec) {
+        win        = n_tokens;
+        topk_bytes = 0;
+    }
 
     ggml_cuda_pool_alloc<int32_t> steps(ctx.pool(), n_tokens*bk::kStepCount);
     ggml_cuda_pool_alloc<float>   scores(ctx.pool(), win*cols);
@@ -272,6 +302,21 @@ void ggml_cuda_basalt_qsa_select(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     basalt_qsa_sel_steps<<<(unsigned) ((n_tokens + 255)/256), 256, 0, stream>>>(range, tail, (int) n_tailx, n_kv,
         (int) n_pool, (int) kpool, (int) (top_k + kpool - 1), (int) n_tokens, steps.get());
+
+    // round M, the decode step: as Basalt's verifier calls them (decode/verify/record_qsa.cpp): the FP32 block scorer
+    // with no active-block bound and the identity skip, then qsa_block_topk (its thread-block cluster form for calls
+    // of up to 16 queries) with the scores' rows as the capacity; the glue's other-sequence blocks and map as above
+    if (dec) {
+        bk::qsa_block_scores((const float *) pooled->data, idx_dim, dead.get(), (const float *) q->data, steps.get(),
+                             n_tokens, cols, s, scores.get(), stream, -1, true);
+        basalt_qsa_sel_foreign<<<(unsigned) n_tokens, 256, 0, stream>>>(range, (int) n_pool, 0, scores.get(), cols);
+        bk::qsa_block_topk(scores.get(), steps.get(), n_tokens, cols, n_list, s, ids, stream);
+        basalt_qsa_sel_map<<<(unsigned) n_tokens, 256, 0, stream>>>(range, tail, pidx, (int) n_tailx, n_kv, (int) n_pool,
+            (int) kpool, steps.get(), ids, n_list, 0);
+        CUDA_CHECK(cudaGetLastError());
+        basalt_qsa_sel_dec_count(n_tokens);
+        return;
+    }
 
     int64_t n_win = 0, n_bf16 = 0;
     for (int64_t t0 = 0; t0 < n_tokens; t0 += win) {

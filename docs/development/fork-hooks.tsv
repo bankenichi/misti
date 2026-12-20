@@ -1037,3 +1037,17 @@ qsadec	ggml/src/ggml-cuda/basalt-qsa-dec.cu	ggml_cuda_basalt_qsa_dec	ggml_basalt
 qsadec	ggml/src/ggml-cuda/basalt-qsa-dec.cu	ggml_cuda_basalt_qsa_dec	ggml_cuda_basalt_sw_use\(GGML_CUDA_BASALT_SW_QSADEC	1	required	the use counter
 qsadec	ggml/src/ggml-cuda/basalt-qsa-dec.cu	ggml_cuda_basalt_qsa_dec	ggml_cuda_basalt_sw_on\(cc, GGML_CUDA_BASALT_SW_QSADEC\)	1	required	opt-in: GGML_CUDA_BASALT_ON names it
 qsadec	tests/test-backend-ops.cpp	(file)	test_qsa_rows\(65536, 2304, n_q_dec\)	1	required	the card comparison cases at a decode window's sizes (1, 3, 8, 16 queries)
+seldec	src/llama-cparams.h	(file)	\bqsa_select_dec\b	1	required	round M, the decode step: a decode or verify window's QSA selection as the merged ggml_qsa_select (LLAMA_QSA_SELECT_DEC)
+seldec	src/llama-context.cpp	(file)	"LLAMA_QSA_SELECT_DEC"	1	required	the switch's one reader
+seldec	src/llama-context.cpp	(file)	\bllm_fused_op_qsa_select_dec_probe\b	2	required	probed like the fused ops, one token a sequence
+seldec	src/llama-context.cpp	(file)	QSA decode selection op ON	1	required	the ON line
+seldec	src/llama-context.cpp	(file)	\bqsa_select_dec_count\(	2	required	the use counter (definition and call)
+seldec	src/llama-context.h	(file)	\bqsa_select_dec_report\(	1	required	
+seldec	src/llama-graph.h	(file)	\bqsa_select_dec_layers\b	1	required	
+seldec	src/llama-graph.cpp	(file)	qsa_select_dec_layers = 0	1	required	reset with the graph's result
+seldec	src/models/qwen4exp.cpp	(file)	qsa_dec_win \? cparams\.qsa_select_dec && n_tokens <= 16 : cparams\.qsa_select	1	required	build_qsa_ids: a decode or verify window of 16 tokens or fewer takes the op under its own switch
+seldec	ggml/src/ggml-cuda/basalt-qsa-select.cu	(file)	bk::qsa_block_scores\(\(const float \*\) pooled->data, idx_dim, dead\.get\(\), \(const float \*\) q->data	1	required	Basalt's FP32 block scorer as its verifier calls it (no active-block bound, the identity skip)
+seldec	ggml/src/ggml-cuda/basalt-qsa-select.cu	(file)	bk::qsa_block_topk\(scores\.get\(\), steps\.get\(\), n_tokens, cols, n_list, s, ids, stream\)	1	required	Basalt's top-k as its verifier calls it (its cluster form for up to 16 queries)
+seldec	ggml/src/ggml-cuda/basalt-qsa-select.cu	(file)	\bbasalt_qsa_sel_dec_count\(	2	required	the use counter (qsaseldec)
+seldec	tests/test-qsa-select.cpp	(file)	a decode token past the top-k	1	required	the CPU reference at decode and verify windows against the brute force
+seldec	tests/test-backend-ops.cpp	(file)	new test_qsa_select\(9001, 0, 1\)	1	required	the card against the CPU at decode sizes

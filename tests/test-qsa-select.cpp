@@ -224,6 +224,11 @@ int main() {
     ok &= run("a short sequence (all cells)", { 1201 }, 17, 0x51e3u, n_threads);
     ok &= run("three sequences", { 2600, 8193, 400 }, 21, 0x51e4u, n_threads);
     ok &= run("one sequence past a top-k partition", { 70001 }, 33, 0x51e5u, n_threads);
+    // fork (round M, the decode step): decode and verify windows, the op LLAMA_QSA_SELECT_DEC builds
+    ok &= run("a decode token past the top-k", { 9001 }, 1, 0x51e6u, n_threads);
+    ok &= run("a verify window past a top-k partition", { 70001 }, 16, 0x51e7u, n_threads);
+    ok &= run("two sequences' decode tokens", { 3001, 8193 }, 1, 0x51e8u, n_threads);
+    ok &= run("a short sequence's verify window (all cells)", { 1201 }, 8, 0x51e9u, n_threads);
     printf("%s\n", ok ? "test-qsa-select: OK" : "test-qsa-select: FAIL");
     return ok ? 0 : 1;
 }

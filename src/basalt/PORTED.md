@@ -797,19 +797,30 @@ Round M, the decode step's kernel (`docs/development/basalt-port.md`, "Round M: 
   copied whole and expanded to FP16 by Basalt's exact-code step times each block's scale; the arithmetic is Basalt's as
   written. The glue (`ggml/src/ggml-cuda/basalt-qsa-dec.cu`) builds Basalt's `ids` and `steps` from the node's cell ids
   and mask (live cells compacted in list order, the KV length -1 so no list is read as a whole prefix).
+- The selection of a decode or verify window (`LLAMA_QSA_SELECT_DEC`): the merged prompt branch's op
+  `GGML_OP_QSA_SELECT`, built for a window of 16 tokens or fewer (under 17 a sequence); in its CUDA glue
+  (`ggml/src/ggml-cuda/basalt-qsa-select.cu`, fork code) a call of 16 queries or fewer runs the pair Basalt's
+  verifier runs (`decode/verify/record_qsa.cpp`): `qsa_block_scores` (FP32) with no active-block bound and the
+  identity skip, then `qsa_block_topk` (its thread-block cluster form for calls of up to 16 queries), from the
+  target `ggml-basalt-qsa-select` as built. The step records, the other sequences' blocks and the cell map are
+  the prompt branch's glue.
 
 | Fork file | What it is |
 |---|---|
 | `ggml/src/ggml-cuda/basalt/glue/qsa_dec_q80.cu` | Basalt's `verify_attn` and `verify_attn_merge` with the q8_0 stage, each changed line marked `fork:`; derived from Basalt (MIT) and NInfer (Apache-2.0), written by an AI agent |
 | `ggml/src/ggml-cuda/basalt-qsa-dec.cu` | the glue of `qsadec`: the node match, the lists kernel, the launch, the use counter |
 
-Round M hooks of the decode step's kernel (the hook table's rows of `qsadec`):
+Round M hooks of the decode step's kernels (the hook table's rows of `qsadec` and `seldec`):
 
 | File | Function or place | Identifier | What it does |
 |---|---|---|---|
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_compute_forward` (`GGML_OP_FLASH_ATTN_EXT`) | `ggml_cuda_basalt_qsa_dec(ctx, dst)` | the cell-ids QSA attention of 1 to 16 queries on Basalt's verify attention, q8_0 in place (`qsadec`, opt-in) |
 | `ggml/src/ggml-cuda/basalt/CMakeLists.txt` | the targets | `ggml-basalt-qsa-dec`, `list(APPEND _basalt_targets ggml-basalt-qsa-dec)` | the kernel's target linked into ggml-cuda |
 | `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `test_qsa_rows(65536, 2304, n_q_dec)` | the kernel against the CPU at 1, 3, 8 and 16 queries |
+| `src/models/qwen4exp.cpp` | `build_qsa_ids` | `qsa_dec_win ? cparams.qsa_select_dec && n_tokens <= 16 : cparams.qsa_select` | a decode or verify window's selection as the merged op (`LLAMA_QSA_SELECT_DEC`, opt-in) |
+| `src/llama-context.cpp`, `.h`, `src/llama-cparams.h`, `src/llama-graph.h`, `.cpp` | the constructor, `resolve_fused_ops`, `process_ubatch` | `"LLAMA_QSA_SELECT_DEC"`, `llm_fused_op_qsa_select_dec_probe`, `qsa_select_dec_count(`, `qsa_select_dec_layers` | the switch's one reader, its device check and ON line, its counter |
+| `ggml/src/ggml-cuda/basalt-qsa-select.cu` | `ggml_cuda_basalt_qsa_select` | `bk::qsa_block_scores(`, `bk::qsa_block_topk(`, `basalt_qsa_sel_dec_count(` | a call of 16 queries or fewer on Basalt's verify-path pair |
+| `tests/test-qsa-select.cpp`, `tests/test-backend-ops.cpp` | `main`, `make_test_cases_eval` | `a decode token past the top-k`, `test_qsa_select(9001, 0, 1)` | the op at decode and verify sizes |
 
 ## Hooks in upstream-owned files
 

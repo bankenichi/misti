@@ -1255,6 +1255,7 @@ public:
     ggml_tensor *              t_mtp_chain_top = nullptr; // fork: F32 [top_k * n_steps], each step's top_k logits (unordered), or null
     int32_t                    qsa_ids_layers  = 0;       // fork: the QSA layers that attend through their selection ids (cparams.qsa_ids)
     int32_t                    qsa_select_layers = 0;     // fork (round M): those whose selection is one ggml_qsa_select (cparams.qsa_select)
+    int32_t                    qsa_select_dec_layers = 0; // fork (round M, the decode step): those of a decode window (cparams.qsa_select_dec)
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;
