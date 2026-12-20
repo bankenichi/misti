@@ -3230,8 +3230,8 @@ Slips, with their count:
   editor): 8. Seven ran nothing. The third had an empty script. The fourth (2026-12-14) was also empty; it hung on its
   interpreter and was stopped. The fifth (2026-12-14) was a helper written by a heredoc, deleted unused. Round M (2026-12-19 and 20): the sixth and seventh
   were empty `python -` heredocs (nothing ran); the eighth, a helper that edits four source lines, was written by a
-  heredoc and run. Three times more Python was given on the command line (`python -c`): an edit that failed its
-  own check, a read of a queue file and a print of a constant.
+  heredoc and run. Four times more Python was given on the command line (`python -c`): an edit that failed its
+  own check, a read of a queue file, a print of a constant and an empty one (nothing ran).
 - An opt-in switch measured while it never ran: 1. Row 4b's first job (its lm2 and lm4 arms and their KLD of 0) ran
   the piece order. The context's gate excluded models with per-layer embeddings without a line, and the MoE cache read
   the switch's variable on its own and widened its ring, so the arms measured the piece order with a wider ring and the
