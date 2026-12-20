@@ -172,6 +172,10 @@ ggml_basalt_target(ggml-basalt-qsa-select "${_basalt_arch}" ${_basalt_q4p}/kerne
 # q8_0 rows staged in place of its INT8 pools); the CUDA form of the cell-ids QSA attention, opt-in qsarows
 # (basalt-qsa-rows.cu)
 ggml_basalt_target(ggml-basalt-qsa-rows "${_basalt_arch}" glue/qsa_rows_q80.cu)
+# Round M (the decode step): the fork's q8_0 form of Basalt's verify attention (glue/qsa_dec_q80.cu: verify_attn and
+# its merge from qsa_dec_attn_body.inc with q8_0 rows staged in place of its INT8 pages); the CUDA form of a decode or
+# verify window's cell-ids QSA attention, opt-in qsadec (basalt-qsa-dec.cu)
+ggml_basalt_target(ggml-basalt-qsa-dec "${_basalt_arch}" glue/qsa_dec_q80.cu)
 
 set(_basalt_targets ggml-basalt-core-glue ggml-basalt-kernels ggml-basalt-kernels-tile ggml-basalt-mmq
     ggml-basalt-prefill-fp8 ggml-basalt-fp8-tma ggml-basalt-window-gemm ggml-basalt-prefill-fp4
@@ -179,6 +183,8 @@ set(_basalt_targets ggml-basalt-core-glue ggml-basalt-kernels ggml-basalt-kernel
     ggml-basalt-prefill-kernels ggml-basalt-prompt-union)
 # Round M (the prompt read's kernels): the selection and the q8_0 union attention, on their own line
 list(APPEND _basalt_targets ggml-basalt-qsa-select ggml-basalt-qsa-rows)
+# Round M (the decode step): the verify attention's q8_0 form, on its own line
+list(APPEND _basalt_targets ggml-basalt-qsa-dec)
 
 # Round K, design b, compiled only until its glue and its run on the card: Basalt's QSA prompt attention, whose KV_MODE 4
 # reads q4_0 K and V blocks as exact int8 codes with each block's scale applied in FP32 (Basalt builds it for the

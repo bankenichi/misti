@@ -18658,6 +18658,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_rows(16384, 2304, 64));
     test_cases.emplace_back(new test_qsa_rows(4099, 2304, 37));
     test_cases.emplace_back(new test_qsa_rows(65536, 2304, 24));
+    // fork (round M, the decode step): a decode or verify window's cell-ids QSA attention (CUDA with
+    // GGML_CUDA_BASALT_ON=qsadec: Basalt's verify kernel on q8_0 rows): one token, a short window, a full 8-query tile
+    // and a 16-token window with a query without a live cell; one cache whose last block is incomplete
+    for (int64_t n_q_dec : {1, 3, 8, 16}) {
+        test_cases.emplace_back(new test_qsa_rows(65536, 2304, n_q_dec));
+    }
+    test_cases.emplace_back(new test_qsa_rows(4099, 2304, 16));
     // fork (round M): a prompt's QSA selection (CUDA: Basalt's BF16 scorer and partitioned top-k): one sequence past the
     // top-k, two sequences (the second's pools after the first's, its own cells fewer than the top-k), a short one (all
     // cells), one past a top-k partition, one of several score windows, and the mask form

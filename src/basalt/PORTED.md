@@ -787,6 +787,30 @@ Round M hooks (the hook table's rows of `qsarows` and `qsaselect`):
 | `src/models/qwen4exp.cpp` | `build_qsa_ids` | `ggml_qsa_select`, `ggml_qsa_select_mask` | a prompt ubatch's selection as the op |
 | `tests/test-backend-ops.cpp`, `tests/CMakeLists.txt` | the cases, the targets | `test_qsa_select`, `test-qsa-select` | the card against the CPU; the CPU against a brute force of Basalt's rule |
 
+Round M, the decode step's kernel (`docs/development/basalt-port.md`, "Round M: the decode step"):
+
+- The cell-ids attention of a decode or verify window (`qsadec`): Basalt's verifier runs `qsa_dec_attn`'s
+  tensor-core kernel (`verify_attn` and `verify_attn_merge` in `qsa_dec_attn_body.inc`) for the rows of every window of
+  an INT8 cache with 8 query heads a KV head. It reads Basalt's INT8 layout (codes, one FP16 scale per 64 values) through
+  a page table, not q8_0's 34-byte blocks, so the fork's file `glue/qsa_dec_q80.cu` (fork code, not a port) carries the
+  two kernels and their helpers with the stage changed: a row is a KV cell read at cell * nb1 + head * nb2, its q8_0 row
+  copied whole and expanded to FP16 by Basalt's exact-code step times each block's scale; the arithmetic is Basalt's as
+  written. The glue (`ggml/src/ggml-cuda/basalt-qsa-dec.cu`) builds Basalt's `ids` and `steps` from the node's cell ids
+  and mask (live cells compacted in list order, the KV length -1 so no list is read as a whole prefix).
+
+| Fork file | What it is |
+|---|---|
+| `ggml/src/ggml-cuda/basalt/glue/qsa_dec_q80.cu` | Basalt's `verify_attn` and `verify_attn_merge` with the q8_0 stage, each changed line marked `fork:`; derived from Basalt (MIT) and NInfer (Apache-2.0), written by an AI agent |
+| `ggml/src/ggml-cuda/basalt-qsa-dec.cu` | the glue of `qsadec`: the node match, the lists kernel, the launch, the use counter |
+
+Round M hooks of the decode step's kernel (the hook table's rows of `qsadec`):
+
+| File | Function or place | Identifier | What it does |
+|---|---|---|---|
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_compute_forward` (`GGML_OP_FLASH_ATTN_EXT`) | `ggml_cuda_basalt_qsa_dec(ctx, dst)` | the cell-ids QSA attention of 1 to 16 queries on Basalt's verify attention, q8_0 in place (`qsadec`, opt-in) |
+| `ggml/src/ggml-cuda/basalt/CMakeLists.txt` | the targets | `ggml-basalt-qsa-dec`, `list(APPEND _basalt_targets ggml-basalt-qsa-dec)` | the kernel's target linked into ggml-cuda |
+| `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `test_qsa_rows(65536, 2304, n_q_dec)` | the kernel against the CPU at 1, 3, 8 and 16 queries |
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call

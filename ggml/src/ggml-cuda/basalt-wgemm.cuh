@@ -32,6 +32,7 @@ enum ggml_cuda_basalt_sw {
     GGML_CUDA_BASALT_SW_QSAUNION, // row 2: QSA prompt attention on Basalt's block-union kernel (basalt-qsa.cu)
     GGML_CUDA_BASALT_SW_HCPROMPT, // row 3: the prompt's hyper-connection reads with the residual in BF16 (basalt-hc.cu)
     GGML_CUDA_BASALT_SW_QSAROWS,  // round M: the cell-ids QSA attention on the block-union kernel, q8_0 read in place (basalt-qsa-rows.cu)
+    GGML_CUDA_BASALT_SW_QSADEC,   // round M: the cell-ids QSA attention of a decode or verify window on Basalt's verify kernel (basalt-qsa-dec.cu)
     GGML_CUDA_BASALT_SW_COUNT,
 };
 
@@ -44,6 +45,11 @@ bool ggml_cuda_basalt_qsa_attn(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // block-union prompt kernel with q8_0 K and V read in place, when qsarows is on and the node has the kernel's shapes.
 // False: nothing launched, ggml-cuda's FlashAttention runs the node.
 bool ggml_cuda_basalt_qsa_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// Round M, the decode step (basalt-qsa-dec.cu): a FLASH_ATTN_EXT over per-query cell lists of 1 to 16 queries (a decode
+// or verify window) on Basalt's verify attention (qsa_dec_attn's 8-head tensor-core kernel and its merge) with q8_0 K
+// and V read in place, when qsadec is on and the node has the kernel's shapes. False: nothing launched.
+bool ggml_cuda_basalt_qsa_dec(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // Round M (basalt-qsa-select.cu): GGML_OP_QSA_SELECT on Basalt's prompt selection (qsa_block_scores_bf16,
 // qsa_block_topk_part), and its mask form. The op exists only where the context's switch builds it (LLAMA_QSA_SELECT).

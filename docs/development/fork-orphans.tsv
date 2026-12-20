@@ -48,3 +48,5 @@ elastic-kv	src/llama-elastic.h	llama-elastic\.h	required	included by llama-conte
 card-reserve	ggml/src/ggml-cuda/ggml-cuda-card.h	ggml-cuda-card\.h	required	included by common.cuh, basalt-elastic.cu and the kernels that allocate
 decode-step	src/llama-decode-step.cpp,src/llama-decode-step.h	llama-decode-step\.(cpp|h)	required	built by src/CMakeLists.txt; the header included by llama-context.cpp, llama-kv-cache.cpp, llama-memory-hybrid-idx.cpp
 keep-sampler	tools/server/server-keep-sampler.h	server-keep-sampler\.h	required	included by tools/server/server-context.cpp
+qsadec	ggml/src/ggml-cuda/basalt-qsa-dec.cu	ggml_cuda_basalt_qsa_dec\b	required	compiled by ggml-cuda's source glob; called from ggml-cuda.cu
+qsadec	ggml/src/ggml-cuda/basalt/glue/qsa_dec_q80.cu	qsa_dec_q80\.cu	required	compiled by ggml/src/ggml-cuda/basalt/CMakeLists.txt (ggml-basalt-qsa-dec)

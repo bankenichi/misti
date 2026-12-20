@@ -91,6 +91,9 @@ static const basalt_sw_def k_basalt_sw[GGML_CUDA_BASALT_SW_COUNT] = {
     { "qsarows", "the cell-ids QSA attention (ggml_flash_attn_ext_rows) of 17 queries or more on Basalt's block-union "
                  "prompt kernel with its split-D fallback, q8_0 K and V rows read in place (glue/qsa_rows_q80.cu), "
                  "FlashAttention otherwise", "queries" },
+    { "qsadec", "the cell-ids QSA attention (ggml_flash_attn_ext_rows) of a decode or verify window (1 to 16 queries) "
+                "on Basalt's verify attention (qsa_dec_attn's 8-head tensor-core kernel and its merge), q8_0 K and V "
+                "rows read in place (glue/qsa_dec_q80.cu), FlashAttention otherwise", "queries" },
 };
 
 static std::atomic<uint64_t> g_basalt_sw_uses[GGML_CUDA_BASALT_SW_COUNT];

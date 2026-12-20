@@ -2973,13 +2973,48 @@ no hosted op: expected equal) and twice on the default placement (expected to di
 **The job.** The round's single 512k job (a local harness script, exit 6 when the script broke, 5 when a switch did
 not engage, 4 when a result is invalid, 0 when every arm held): the fit section's four arms unchanged; at the 512k
 daily configuration (a 150k read and decode at depth) the default, the QSA ids, the prompt-kernel stack, the decode
-switches alone and stacked (the grid, the kept sampler, both), the full stack with a DFlash2 column and an MTP column;
+switches alone and stacked (the grid, the kept sampler, both; `qsadec` alone), the full stack with a DFlash2 column and an MTP column;
 two profile arms (op, host and step timing: the full stack's prompt read, and its decode at depth); the repeat check;
-KLD at 16k at `-ub 4096` and at a decode's ubatch (`-ub 16`, one 16k chunk: the default, the grid, the QSA ids, both);
+KLD at 16k at `-ub 4096` and at a decode's ubatch (`-ub 16`, one 16k chunk: the default, the grid, the QSA ids, both, `qsadec`);
 greedy equality against the default. Every arm asserts its switches' lines and counters. Basalt's row is round L's.
 
-Not yet answered: what the grid and the kept sampler save a step on the card, and whether the grid's KLD at `-ub 16`
-stays at the floor.
+**Basalt's decode attention (`qsadec`).** `GGML_CUDA_BASALT_ON=qsadec` runs the cell-ids attention of a decode or
+verify window (`ggml_flash_attn_ext_rows` of 1 to 16 queries, `LLAMA_QSA_IDS=1`) on Basalt's verify attention: the
+tensor-core kernel its verifier runs for every window of an INT8 cache with 8 query heads a KV head
+(`qsa_dec_attn_body.inc`: `verify_attn` and `verify_attn_merge`, called through `qsa_dec_attn` by
+`decode/verify/record_qsa.cpp`). Q.K and P.V on FP16 tensor cores with FP32 sums, a query's cells in spans of 128 run
+as 32-cell tiles with the softmax online in the log2 domain, two warps a span, the spans merged in order; a query's
+bits depend on the query alone. The fork's cache is q8_0, which Basalt's kernel does not read (its INT8 mode is codes
+with one FP16 scale per 64 values in their own arrays, its q8_0 reader is the K side of its K8/V5 hybrid), so the
+fork's file `glue/qsa_dec_q80.cu` carries Basalt's kernel and merge with the stage changed and nothing else: a row is
+a KV cell, read at cell x nb1 + head x nb2 of ggml's views (no page table), and a cell's q8_0 row (272 bytes) is copied
+whole and expanded to FP16 by Basalt's exact-code step times each 32-value block's scale, the FP16 values of
+ggml-cuda's own q8_0 conversion. The glue (`basalt-qsa-dec.cu`) compacts each query's live cells in list order (one
+warp a query) into Basalt's `ids` and `steps` (the count as the width, the KV length -1 so a list is never read as a
+whole prefix: the cells are KV slots, not ranks), checks the node's shapes (q8_0 K and V of 256 with 16-byte rows, 8
+query heads a KV head, scale 1/16, no ALiBi, softcap, sinks, bias or tail, the cell-ids graph's 0 / -inf mask) and
+names a node it does not take once on stderr with the reason. Scratch from the pool, at most 16 queries: about 4.8 MiB
+for lists of 2,304 entries, nothing that grows with the context. Stderr: `ggml_cuda_basalt: qsadec ON on device N` at
+load, `ggml_cuda_basalt: qsadec: N uses (...)` at powers of two, with `GGML_CUDA_BASALT_LOG=1` once `qsa decode
+attention runs ...`. **Built; not run on the card.** The kernel runs only there. Its `test-backend-ops` cases (the
+prompt branch's `test_qsa_rows` at 1, 3, 8 and 16 queries, and 16 on a cache whose last block is incomplete) ran on the
+CPU backend alone (`-b CPU -o FLASH_ATTN_EXT -p n_list=2304`, 8 of 8 with the prompt branch's three: the graphs build
+and the CPU path runs; nothing was compared with the card). Its arms are in the job: `dec_qsadec` against `dec`, the
+full stack with it, and a KLD row at `-ub 16` (`kld16_qsadec`) against the floor of 0.019.
+
+**The selection, and what stays.** The ops that grow with depth on the cell-ids path are the selection's more than
+the attention's: at 150k the top-k 0.794 ms and the pooled keys' gather 0.582 ms a graph, against the attention's
+growth of 0.165 ms (the table above). Basalt's verifier selects with `qsa_block_scores` (FP32) and `qsa_block_topk`
+(`qsa_select.cu`; its cluster form for calls of up to 16 queries), which the merged prompt branch's target
+`ggml-basalt-qsa-select` builds unchanged; that branch's op `GGML_OP_QSA_SELECT` (`LLAMA_QSA_SELECT`) is built for
+ubatches of 17 tokens a sequence or more, and a decode or verify window keeps the chain. The decode form is the next
+commit of this round. The gather stays: the fork's indexer cache keeps the pooled rows among the per-cell rows and the
+op takes the pooled keys as one contiguous tensor, so the gather goes only with the pooled-only indexer cache
+(Basalt's layout), whose worth the 512k job's `kv_gap_150k` arm left unresolved (-1.7 %, within the spread).
+`indexer_append` (the new cells' pooled keys) does not grow with depth and is not ported.
+
+Not yet answered: what the grid, the kept sampler and `qsadec` save a step on the card, and whether the grid's
+and `qsadec`'s KLD at `-ub 16` stay at the floor.
 
 ### Round M: the prompt read's kernels (2026-12-20, built without the card)
 
@@ -3176,7 +3211,7 @@ Slips, with their count:
   under ctest without the toolkit's bin folder on PATH, and four "System Error ... was not found" dialogs reached the
   desktop. Fixed by the launcher above.
 - Python read from standard input or written by a heredoc, against the rule (`python -`, a .py file only through the
-  editor): 8. None ran anything. The third had an empty script. The fourth (2026-12-14) was also empty; it hung on its
+  editor): 8. Seven ran nothing. The third had an empty script. The fourth (2026-12-14) was also empty; it hung on its
   interpreter and was stopped. The fifth (2026-12-14) was a helper written by a heredoc, deleted unused. Round M (2026-12-19 and 20): the sixth and seventh
   were empty `python -` heredocs (nothing ran); the eighth, a helper that edits four source lines, was written by a
   heredoc and run. Three times more Python was given on the command line (`python -c`): an edit that failed its

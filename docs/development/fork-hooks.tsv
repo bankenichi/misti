@@ -1028,3 +1028,12 @@ keep-sampler	tools/server/server-context.cpp	(file)	keep_sampler\.done\(	1	requi
 keep-sampler	tools/server/server-context.cpp	(file)	if \(!server_keep_sampler_on\(\)\)	1	required	server_slot::reset leaves the kept sampler attached
 ple-ahead-map	src/models/models.h	(file)	std::unordered_map<int32_t, uint64_t>\s+pf_rows;	1	required	round M: the rows read ahead by row
 ple-ahead-map	src/models/qwen4exp.cpp	(file)	pf_rows\.try_emplace\(	1	required	prefetch_next keeps a row's first ticket; take_unread looks rows up
+qsadec	ggml/src/ggml-cuda/basalt-wgemm.cu	k_basalt_sw	"qsadec"	1	required	round M, the decode step: the switch's name
+qsadec	ggml/src/ggml-cuda/basalt-wgemm.cuh	(file)	\bGGML_CUDA_BASALT_SW_QSADEC\b	1	required	the switch's entry
+qsadec	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_compute_forward	ggml_cuda_basalt_qsa_dec\(ctx, dst\)	1	required	the cell-ids QSA attention of a decode or verify window (1 to 16 queries) on Basalt's verify attention, q8_0 read in place
+qsadec	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	ggml_basalt_target\(ggml-basalt-qsa-dec 	1	required	the q8_0 verify kernel's target
+qsadec	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	list\(APPEND _basalt_targets ggml-basalt-qsa-dec\)	1	required	linked into ggml-cuda
+qsadec	ggml/src/ggml-cuda/basalt-qsa-dec.cu	ggml_cuda_basalt_qsa_dec	ggml_basalt_glue::qsa_dec_q80\(	1	required	the kernel
+qsadec	ggml/src/ggml-cuda/basalt-qsa-dec.cu	ggml_cuda_basalt_qsa_dec	ggml_cuda_basalt_sw_use\(GGML_CUDA_BASALT_SW_QSADEC	1	required	the use counter
+qsadec	ggml/src/ggml-cuda/basalt-qsa-dec.cu	ggml_cuda_basalt_qsa_dec	ggml_cuda_basalt_sw_on\(cc, GGML_CUDA_BASALT_SW_QSADEC\)	1	required	opt-in: GGML_CUDA_BASALT_ON names it
+qsadec	tests/test-backend-ops.cpp	(file)	test_qsa_rows\(65536, 2304, n_q_dec\)	1	required	the card comparison cases at a decode window's sizes (1, 3, 8, 16 queries)

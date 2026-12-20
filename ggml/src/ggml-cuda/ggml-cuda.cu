@@ -3470,6 +3470,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             if (ggml_cuda_basalt_qsa_rows(ctx, dst)) {
                 break;
             }
+            // round M, the decode step: the cell-ids form of a decode or verify window on Basalt's verify kernel (opt-in qsadec)
+            if (ggml_cuda_basalt_qsa_dec(ctx, dst)) {
+                break;
+            }
             ggml_cuda_flash_attn_ext(ctx, dst);
             break;
         case GGML_OP_CROSS_ENTROPY_LOSS:
