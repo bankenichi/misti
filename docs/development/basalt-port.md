@@ -3198,7 +3198,7 @@ order. Rows of one op and name summed; the attention and GDN rows are one per la
 | HC_MIX f32 [hc_read] | 4.9 % | 24.6 | `hcprompt` | yes (its counter; the f32 and BF16 rows not separable from it) |
 | HC_MIX bf16 [hc_read] | 3.4 % | 16.7 | `hcprompt` | yes |
 | IM2COL f32 (the PLE conv) | 3.0 % | 14.8 | `pleprompt` (built after this run) | not in this build; takes the replay graph since the last commit (below) |
-| MUL f32 [ffn_moe_weighted] | 2.7 % | 13.4 | none: Basalt's `moe_combine` (or its hc write) sums the experts | no switch |
+| MUL f32 [ffn_moe_weighted] | 2.7 % | 13.4 | none: likely already `fusion.cu`'s weighted reduction (the MUL and the experts' ADDs as one kernel; a fused group is charged to its first node; not confirmed from the log); Basalt's `moe_combine` or hc write sums BF16 rows | no switch |
 | MUL_MAT i8 [linear_attn_out] | 2.5 % | 12.3 | `q8prompt` | yes (its counter) |
 | MUL_MAT i8 [z] | 2.3 % | 11.3 | `q8prompt` | yes |
 | DSV4_HC_POST f32 [hc_combine] | 2.2 % | 11.2 | the fork's fused hc write | - |
@@ -3237,7 +3237,11 @@ its prompt kernels (`prefill/gdn.cpp` calls them for every chunk: there is no gr
 experts' weighting, their sum and the shared expert (with its sigmoid gate) are one `moe_combine` kernel, or are
 summed inside the next layer's hc write (`HcCombine`, `combine.cpp`) when the FP4 experts run fused; and the small
 per-layer nodes that make the fork's 30.6 % (norms, gates, broadcasts, views made contiguous, the experts' sum as
-separate ADDs) do not exist as launches in Basalt (they are inside its prompt-chunk kernels). At 9.0 s against 19-21 s,
+separate ADDs where the reduction fusion does not take them) do not exist as launches in Basalt (they are inside
+its prompt-chunk kernels). Next pieces, in order: `gdnprompt`'s replay form (the GDN chain, about 12 % in the rows
+printed plus its small nodes; its matcher must take `build_conv_state_replay`'s CONT form and the GDN op's replay
+inputs, with the kept tokens replayed before the chunk), then naming the 30.6 % (the report's 80-row cut hides it:
+a run with the rows by op and name summed over layers would show which small nodes to fuse). At 9.0 s against 19-21 s,
 the rows on Basalt's kernels here (attention, selection, experts, HC reads, I8 products: about 45 % of the card time)
 are not where the difference is; the generic GDN chain, the unprinted small nodes and the MoE combine are.
 
