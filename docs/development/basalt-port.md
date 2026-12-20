@@ -3180,6 +3180,63 @@ nodes still run for a ubatch of several sequences, one of fewer than 17 tokens (
 ubatch (`rs_replay`) and a layer on the CPU; `hcprompt`'s BF16 streams are cast to F32 before the block
 (`hc_flush`), so it combines with `hcprompt`. A job that asserts uses must send a one-sequence prompt.
 
+**Where the full stack's 150k read spends its card time (job `one512_m9` at 129d17961, read with node names).** The
+switches: `LLAMA_QSA_IDS`, `LLAMA_QSA_SELECT`, `GGML_CUDA_BASALT_ON=q8prompt,hcprompt,qsarows,qsadec`, the lent prompt,
+the PLE read-ahead, the DFlash2 drafter loaded; `GGML_CUDA_OP_TIMING=4`, `GGML_CUDA_OP_TIMING_NAMES=1`, CUDA graphs
+off. The last full table before the read ends (4 graphs of the chunks of 10,752 and 4,143 tokens at 131k-146k
+depth): 497.7 ms a graph; the 78 rows printed hold 69.4 %, the other 30.6 % (152 ms a graph) is in rows below 0.9 ms
+a graph each that the report does not print. The table before it (at 116k-131k, 535.7 ms a graph) has the same
+order. Rows of one op and name summed; the attention and GDN rows are one per layer (unnamed nodes).
+
+| Op [node name] | Share | ms a graph | Switch that should take it | Took it? |
+|---|---|---|---|---|
+| (rows not printed, each below 0.9 ms a graph) | 30.6 % | 152.4 | - | - |
+| FLASH_ATTN_EXT f32 (the QSA layers' cell-ids attention) | 9.8 % | 48.7 | `qsarows` | yes (its counter; Basalt's union kernel) |
+| MUL_MAT_ID nvfp4 [ffn_moe_gate] (the whole gate-up-down chain) | 9.1 % | 45.5 | `fp4prompt` / `a4x2prompt` (default on) | yes (its log lines; one row for the chain) |
+| QSA_SELECT f32 [indexer_sel_ids] | 8.5 % | 42.4 | `qsaselect` | yes (its counter) |
+| GATED_DELTA_NET f32 (the GDN layers) | 5.9 % | 29.2 | `gdnprompt` (default on) | **no**: its log line never appears (replay graph, below) |
+| HC_MIX f32 [hc_read] | 4.9 % | 24.6 | `hcprompt` | yes (its counter; the f32 and BF16 rows not separable from it) |
+| HC_MIX bf16 [hc_read] | 3.4 % | 16.7 | `hcprompt` | yes |
+| IM2COL f32 (the PLE conv) | 3.0 % | 14.8 | `pleprompt` (built after this run) | not in this build; would not take it here either (replay, below) |
+| MUL f32 [ffn_moe_weighted] | 2.7 % | 13.4 | none: Basalt's `moe_combine` (or its hc write) sums the experts | no switch |
+| MUL_MAT i8 [linear_attn_out] | 2.5 % | 12.3 | `q8prompt` | yes (its counter) |
+| MUL_MAT i8 [z] | 2.3 % | 11.3 | `q8prompt` | yes |
+| DSV4_HC_POST f32 [hc_combine] | 2.2 % | 11.2 | the fork's fused hc write | - |
+| SSM_CONV f32 [conv_output_raw] | 2.2 % | 11.1 | `gdnprompt` | **no** (replay) |
+| CONT f32 [conv_input] | 2.1 % | 10.6 | `gdnprompt` | **no** (replay) |
+| MUL_MAT q8_0 [ffn_shexp] | 1.6 % | 7.9 | none (q8_0 weight, MMQ) | - |
+| MUL_MAT i8 [Qcur_full] | 1.3 % | 6.7 | `q8prompt` | yes |
+| RMS_NORM f32 [norm] (cols 32: the GDN output norm) | 1.2 % | 6.0 | `gdnprompt` | **no** (replay) |
+| ADD f32 [ffn_out], MUL [ffn_shexp_gated] | 1.6 % | 8.1 | none: Basalt's `moe_combine` | no switch |
+| MUL_MAT i8 [ffn_gate], [ffn_up], [attn_output] | 2.6 % | 12.8 | `q8prompt` | yes |
+| MUL_MAT bf16 [ffn_moe_logits], [shared_expert_gate] | 1.3 % | 6.3 | none | - |
+
+Why `q8prompt` and `hcprompt` brought nothing (26.8 s with `qsarows` alone, 27.6 s with both added; one run each,
+so the 3 % between them is not resolved): both took their nodes (`q8prompt: 1024 uses (4241856 columns)`,
+`hcprompt: 512 uses (2573960 tokens)` before the read's middle; the exit totals are missing because the server died
+on the decode assert), but at depth the rows they serve are small: all I8 products together 8.7 % of the card time
+(43 ms a graph), both HC_MIX forms 8.3 % (41 ms). They replace kernels (dense_sk, the fork's fused hc read) that were
+close to Basalt's on these shapes, so at most a few percent of the read moves.
+
+**`gdnprompt` and `pleprompt` do not run with the drafter.** A DFlash2 drafter gives the target context
+`n_rs_seq > 0`, which turns on `rs_replay` for qwen4exp (`llama-context.cpp`): the GDN layers' conv input is then
+`build_conv_state_replay`'s `CONT(transpose(concat(window rows, x)))` (the CONT [conv_input] row) and the GDN op keeps
+the replay inputs, so `gdnprompt`'s matcher (a CONCAT on dim 0 of the state and the transposed qkv, no replay)
+never matches and the GDN chain runs on generic nodes (GATED_DELTA_NET, SSM_CONV, the CONT, the q/k norms and the
+small nodes in the 30.6 %). `pleprompt` excludes `rs_replay` for the same reason (the replay store writes the window
+channels-first through the window-column input). Both need a replay form: the window gathered and transposed into
+Basalt's history layout (`[channel][9]`, `[channel][3]`), and the replay store fed from the op's rows. Not done in
+this round (no card to check a conv state that only a decode after the prompt reads).
+
+What Basalt does differently at the graph level, from its source (`prefill/`): the GDN layers run as one chain on
+its prompt kernels (`prefill/gdn.cpp` calls them for every chunk: there is no graph form to miss); the routed
+experts' weighting, their sum and the shared expert (with its sigmoid gate) are one `moe_combine` kernel, or are
+summed inside the next layer's hc write (`HcCombine`, `combine.cpp`) when the FP4 experts run fused; and the small
+per-layer nodes that make the fork's 30.6 % (norms, gates, broadcasts, views made contiguous, the experts' sum as
+separate ADDs) do not exist as launches in Basalt (they are inside its prompt-chunk kernels). At 9.0 s against 19-21 s,
+the rows on Basalt's kernels here (attention, selection, experts, HC reads, I8 products: about 45 % of the card time)
+are not where the difference is; the generic GDN chain, the unprinted small nodes and the MoE combine are.
+
 `qsaunion` and the mask path: `qsaunion` serves the mask path (`TOP_K_MASK` masks); with `LLAMA_QSA_IDS=1` no node
 takes it, so a job must not count on it there. Until this round it turned a q8_0 cache into a whole-cache FP16 copy
 on every prompt attention, a buffer that grows with the context. **Since round M's last commit a q8_0 cache is read
