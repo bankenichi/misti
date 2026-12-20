@@ -3955,6 +3955,16 @@ struct ggml_cuda_op_timing {
         return n;
     }
 
+    // GGML_CUDA_OP_TIMING_NAMES=1 (fork, round M): the key also carries the node's name without its "-<layer>" suffix,
+    // so rows that share an op, a type and a width (the 4-, 8- and 32-column nodes of a prompt) name their graph node
+    static bool by_name() {
+        static const bool on = [] {
+            const char * env = getenv("GGML_CUDA_OP_TIMING_NAMES");
+            return env != nullptr && atoi(env) != 0;
+        }();
+        return on;
+    }
+
     struct rec {
         cudaEvent_t  ev;
         const char * desc;   // nullptr: the end of a graph
@@ -3963,6 +3973,7 @@ struct ggml_cuda_op_timing {
         int64_t      ne01;
         int64_t      ne1;
         bool         mul_mat;
+        char         name[GGML_MAX_NAME];
     };
 
     std::vector<cudaEvent_t> pool;
@@ -3981,13 +3992,25 @@ struct ggml_cuda_op_timing {
 
     void record(const ggml_tensor * t, cudaStream_t stream) {
         rec r = { next_event(), ggml_op_desc(t), t->src[0] ? t->src[0]->type : GGML_TYPE_COUNT,
-                  t->src[0] ? t->src[0]->ne[0] : 0, t->src[0] ? t->src[0]->ne[1] : 0, t->ne[1], t->op == GGML_OP_MUL_MAT && t->src[0] };
+                  t->src[0] ? t->src[0]->ne[0] : 0, t->src[0] ? t->src[0]->ne[1] : 0, t->ne[1], t->op == GGML_OP_MUL_MAT && t->src[0], {0} };
+        if (by_name()) {
+            // the name without a trailing "-<digits>" (the layer), so a node's layers add up in one row
+            snprintf(r.name, sizeof(r.name), "%s", t->name);
+            size_t n = strlen(r.name);
+            size_t d = n;
+            while (d > 0 && r.name[d - 1] >= '0' && r.name[d - 1] <= '9') {
+                d--;
+            }
+            if (d < n && d > 0 && r.name[d - 1] == '-') {
+                r.name[d - 1] = '\0';
+            }
+        }
         CUDA_CHECK(cudaEventRecord(r.ev, stream));
         recs.push_back(r);
     }
 
     void end_graph(cudaStream_t stream) {
-        rec r = { next_event(), nullptr, GGML_TYPE_COUNT, 0, 0, 0, false };
+        rec r = { next_event(), nullptr, GGML_TYPE_COUNT, 0, 0, 0, false, {0} };
         CUDA_CHECK(cudaEventRecord(r.ev, stream));
         recs.push_back(r);
         if (++n_graphs < report_every()) {
@@ -4004,13 +4027,17 @@ struct ggml_cuda_op_timing {
             }
             float ms = 0.0f;
             CUDA_CHECK(cudaEventElapsedTime(&ms, a.ev, recs[k + 1].ev));
-            char key[160];
+            char key[240];
             if (a.mul_mat) {
                 snprintf(key, sizeof(key), "MUL_MAT %s %lldx%lld cols=%lld", ggml_type_name(a.type0),
                     (long long) a.ne00, (long long) a.ne01, (long long) a.ne1);
             } else {
                 snprintf(key, sizeof(key), "%s%s%s cols=%lld", a.desc, a.type0 != GGML_TYPE_COUNT ? " " : "",
                     a.type0 != GGML_TYPE_COUNT ? ggml_type_name(a.type0) : "", (long long) a.ne1);
+            }
+            if (by_name()) {
+                const size_t l = strlen(key);
+                snprintf(key + l, sizeof(key) - l, " [%s]", a.name);
             }
             auto & s = totals[key];
             s.ms += ms;
@@ -4019,8 +4046,9 @@ struct ggml_cuda_op_timing {
         }
         std::vector<std::pair<std::string, acc>> v(totals.begin(), totals.end());
         std::sort(v.begin(), v.end(), [](auto & x, auto & y) { return x.second.ms > y.second.ms; });
-        GGML_LOG_WARN("op timing over %lld graphs: %.3f ms per graph\n", (long long) n_graphs, ms_graphs / n_graphs);
-        for (size_t k = 0; k < v.size() && k < 30; ++k) {
+        GGML_LOG_WARN("op timing over %lld graphs: %.3f ms per graph%s\n", (long long) n_graphs, ms_graphs / n_graphs,
+            by_name() ? " (by node name, GGML_CUDA_OP_TIMING_NAMES)" : "");
+        for (size_t k = 0; k < v.size() && k < (by_name() ? (size_t) 80 : (size_t) 30); ++k) {
             GGML_LOG_WARN("  %8.3f ms/graph %6.1f%%  x%-7.1f %s\n", v[k].second.ms / n_graphs,
                 100.0 * v[k].second.ms / ms_graphs, (double) v[k].second.n / n_graphs, v[k].first.c_str());
         }

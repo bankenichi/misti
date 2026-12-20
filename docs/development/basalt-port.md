@@ -2954,6 +2954,42 @@ What needs the card: the `QSA_SELECT` cases on CUDA; the op timing table's LIGHT
 512-wide rows against the new QSA_SELECT row (the selection was 1,121.9 ms of the 4,269.8 ms timed on the cell-ids
 path); the KLD of the cell-ids path with the switch on against off.
 
+**Step 3: the other rows of the profile against the switches.** A correction first: the op timing's width is the
+node's `ne[1]` (`cols=` in the key), not a source width. So the "512-wide" rows are the window loop's nodes over 512
+queries, and the "4, 8 and 32 wide" rows are nodes of 4, 8 and 32 columns; the 4-column ones are `[n_embd, hc, T]`
+stream tensors (hc = 4), which is why they appear on both paths.
+
+| Profile row (cell-ids path) | Switch that covers it | State |
+|---|---|---|
+| FLASH_ATTN_EXT, 35.8 % | `qsarows` (opt-in) | piece 1 |
+| the selection, 26.3 % | `LLAMA_QSA_SELECT=1` | piece 2 |
+| HC_MIX, 7.9 % | `hcprompt` (opt-in) | round L, never ran in a measured arm |
+| I8, 8.0 % | `q8prompt` (opt-in; takes its shapes before `i8prompt`) | round L, never ran in a measured arm |
+| MUL_MAT_ID nvfp4, 4.9 % | `a4x2prompt` (default on); `a4prompt` (opt-in) replaces it | ran or not: unknown (no `GGML_CUDA_BASALT_LOG`) |
+| GATED_DELTA_NET (op_stack 3.8 %) | `gdnprompt` (default on) | ran or not: unknown |
+| cols 4, 8 and 32 (MUL, SUB, REPEAT, MUL_MAT f32 2048x1), 8.3 % | none identified | not attributed, see below |
+| IM2COL, 1.2 % | none: the PLE block's dilated conv (`build_ple`, the layers `hparams.is_ple` names) | not ported, see below |
+
+The 4-, 8- and 32-column rows: the 4-column MUL and REPEAT nodes include the PLE block's grouped norms, gate and value
+broadcast (`[n_embd, hc, T]`) and the hyper-connection combine when its fused op is off; the 32- and 8-column MULs and
+the `2048x1` F32 product are not found by reading the builders, and SUB with 4 columns is not built by the model's
+code at all (its only `ggml_sub` is the selection's, 2,051 columns), so it may be a fused group charged to its first
+node. They cannot be assigned from the code. `GGML_CUDA_OP_TIMING_NAMES=1` (this round, with `GGML_CUDA_OP_TIMING`)
+adds each node's name without its layer suffix to the key, so the next card run names them; nothing is ported for
+them before that.
+
+The PLE block: Basalt runs its prompt PLE as two GEMMs and one kernel for the rest (`prefill/ple.cpp`,
+`native_ple_postops_batch`: the grouped norms, the gate, the dilated conv over the history, SiLU and the residual
+add); the fork runs the same block as about 25 generic nodes with IM2COL at 1.2 %. The block's total is not measured
+(its nodes share rows with others); the names option measures it. Not ported in this round: it needs its own op
+(the conv history is the fork's per-sequence conv state, written back by the graph), a CPU reference and a test, and
+it is the next piece if the named rows show it above 1 %.
+
+`qsaunion` stays off the measured path: it serves the mask path (`TOP_K_MASK` masks), which the 512k configuration
+does not use once `LLAMA_QSA_IDS=1` is set, and its whole-cache FP16 copy grows with the context. Its F16 copy is not
+removed; `qsarows` is the cell-ids path's attention. A job must not set `qsaunion` with `LLAMA_QSA_IDS=1` (no node
+would take it) nor use the mask path at 512k with `qsaunion` (the copy grows with the context).
+
 ## Not yet ported
 
 - **Round B:** the adaptive tier with heat swaps and its bus budget (the card budget and the elastic KV are in, see

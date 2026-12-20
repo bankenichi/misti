@@ -856,6 +856,7 @@ qsaselect	src/models/qwen4exp.cpp	(file)	\bggml_qsa_select_mask\(	1	required
 qsaselect	tests/test-backend-ops.cpp	(file)	\bnew test_qsa_select\(	6	required	the card against the CPU reference
 qsaselect	tests/CMakeLists.txt	(file)	test-qsa-select\.cpp	1	required	the CPU reference against a brute force of Basalt's rule
 qsaselect	tests/test-backend-ops.cpp	(file)	#include "test-qsa-select-problem\.h"	1	required	the shared problem builder (also included by tests/test-qsa-select.cpp)
+cuda-op-timing	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_op_timing	"GGML_CUDA_OP_TIMING_NAMES"	1	required	round M: the key also names the node (its name without the layer suffix)
 draft-ctx-rows	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_get_rows	ggml_compute_forward_get_rows_i8\(	1	required	the CPU gather of I8 rows (a draft head's context rows read from the target's int8 head)
 draft-ctx-rows	ggml/src/ggml-cuda/getrows.cu	ggml_cuda_get_rows_switch_src0_type	\(const int8_t \*\) src0_d	1	required	the CUDA gather of I8 rows
 draft-ctx-rows	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_GET_ROWS	GGML_TYPE_I8	1	required	CUDA takes the I8 gather (else the scheduler moves the target's head to the CPU)
