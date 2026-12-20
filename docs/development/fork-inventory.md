@@ -362,6 +362,26 @@ group-64 Q2_0 and group-128 is detected by tensor span (`gguf_normalize_legacy_p
 - Engagement: stderr at load `llama_context: QSA decode selection op ON (...)` or `OFF (<why>)`; `llama_context: QSA decode selection op: N ubatches, N layer passes, N tokens` at powers of two and at exit; on CUDA the op's `ggml_cuda_basalt: qsaselect ON on device D: ...` and `ggml_cuda_basalt: qsaseldec: N uses (M queries) ...` at powers of two, `... uses in all ...` at exit.
 - Tests: `test-qsa-select` (CPU: against a brute force of Basalt's rule and the chain's cells) at 1 token, a 16-token window, two sequences' tokens and an 8-token window of a short sequence; `test-backend-ops` `test_qsa_select(9001, 0, 1)`, `(70001, 0, 16)`, `(3001, 8193, 1)`, `(150001, 0, 4)` (CUDA against the CPU; needs the card).
 
+### pstore — Basalt's pooled-only indexer store in place of the q8_0 pooled-key gather (round M, decode step)
+- Hook table rows: 15 required; no new files.
+- Fork lines: `src/llama-memory-hybrid-idx.h` and `.cpp` (`pstore_enable`: per QSA layer an F32 tensor of
+  kpool_pad(cells / kpool) pool rows plus n_ubatch / kpool + 2 scratch rows of idx_dim, on the layer's indexer
+  buffer type, zeroed, every pool staled so the next ubatch writes them all; `set_input_kpool` fills each new
+  pool's store row, its index in the one sequence, and the padded entries' scratch rows), `src/models/qwen4exp.cpp`
+  (`build_inp_kpool`: the I64 input `new_pool_store`; `build_qsa_sel`: the fresh pooled keys `ggml_set_rows` into
+  the store, mode 1 after a round trip through the rep rows' type, and the layer's `pooled` a view of the store's
+  first n_pool rows instead of `gather_pooled`), `src/llama-context.cpp` and `.h` (the one reader of
+  `LLAMA_QSA_POOLED_STORE`, the allocation after the memory, the ON/OFF line, the counter), `src/llama-graph.h`
+  and `.cpp` (`qsa_pstore_layers`).
+- Opt-in `LLAMA_QSA_POOLED_STORE=1` (the q8_0 values the gather reads: the same bits as the gather) or `=2` (or
+  `f32`: Basalt's unrounded FP32, another rule, a KLD row decides). qwen4exp only, one sequence only
+  (`n_seq_max` 1, the server's `-np 1`); the q8_0 rep rows stay (the key | gate rows re-pool after an edit).
+  Size: at -c 524288 and -ub 4096 about 64.5 MiB a QSA layer, allocated at load.
+- Engagement: stderr at load `llama_context: QSA pooled-key store ON (...)` or `OFF (<why>)`; `llama_context: QSA
+  pooled-key store: N ubatches, N layer passes` at powers of two and at exit.
+- Tests: the pack on the CPU backend (`m_decode_check.py` arms `pstore`, `grid_pstore` against `ref`, equal
+  tokens required; `pstore_f32` reported); no unit test.
+
 ### profile-range — a profiler's capture range over chosen steps
 - Hook table rows: 2 required (`LLAMA_PROFILE_STEPS` in `tools/server/server-context.cpp`, `"ggml_backend_cuda_profiler_range"` in `ggml/src/ggml-cuda/ggml-cuda.cu`).
 - Opt-in `LLAMA_PROFILE_STEPS=a-b` (server): `cudaProfilerStart` and `cudaProfilerStop` around the chosen verify steps, for an external profiler started with its capture range on the profiler API. Backends: CUDA. Tests: none.

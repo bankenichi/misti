@@ -1051,3 +1051,18 @@ seldec	ggml/src/ggml-cuda/basalt-qsa-select.cu	(file)	bk::qsa_block_topk\(scores
 seldec	ggml/src/ggml-cuda/basalt-qsa-select.cu	(file)	\bbasalt_qsa_sel_dec_count\(	2	required	the use counter (qsaseldec)
 seldec	tests/test-qsa-select.cpp	(file)	a decode token past the top-k	1	required	the CPU reference at decode and verify windows against the brute force
 seldec	tests/test-backend-ops.cpp	(file)	new test_qsa_select\(9001, 0, 1\)	1	required	the card against the CPU at decode sizes
+pstore	src/llama-context.cpp	(file)	"LLAMA_QSA_POOLED_STORE"	1	required	round M, the decode step: Basalt's pooled-only indexer store in place of the q8_0 pooled-key gather (LLAMA_QSA_POOLED_STORE); the switch's one reader
+pstore	src/llama-context.cpp	(file)	QSA pooled-key store ON	1	required	the ON line, with the store's layers, MiB and rows
+pstore	src/llama-context.cpp	(file)	mh->pstore_enable\(cparams\.n_ubatch, hparams\.indexer_head_size,	1	required	the store allocated once the memory exists (one sequence only)
+pstore	src/llama-context.cpp	(file)	\bqsa_pstore_count\(	2	required	the use counter (definition and call)
+pstore	src/llama-context.h	(file)	\bqsa_pstore_report\(	1	required	
+pstore	src/llama-graph.h	(file)	\bqsa_pstore_layers\b	1	required	
+pstore	src/llama-graph.cpp	(file)	qsa_pstore_layers = 0	1	required	reset with the graph's result
+pstore	src/llama-memory-hybrid-idx.h	(file)	\bpstore_enable\(	1	required	the store's API on the hybrid indexer memory
+pstore	src/llama-memory-hybrid-idx.cpp	(file)	size_t llama_memory_hybrid_idx::pstore_enable\(	1	required	kpool_pad(cells / kpool) pool rows plus n_ubatch / kpool + 2 scratch rows of F32 per QSA layer, on the layer's indexer buffer type, zeroed
+pstore	src/llama-memory-hybrid-idx.cpp	(file)	nstore\[i_new\] = \(int64_t\) pi;	1	required	set_input_kpool: a new pool's store row is its index in the one sequence
+pstore	src/llama-memory-hybrid-idx.cpp	(file)	nstore\[i\] = \(int64_t\) mem->pstore_rows_real\(\) \+ \(i - n_new\);	1	required	a padded new entry writes a scratch row
+pstore	src/models/qwen4exp.cpp	(file)	ubatch, new_pool_pos, pool_range, new_pool_store\);	1	required	the input's store rows filled
+pstore	src/models/qwen4exp.cpp	(file)	inp->new_pool_store = ggml_new_tensor_1d	1	required	build_inp_kpool: the store rows' input when the store is on
+pstore	src/models/qwen4exp.cpp	(file)	ggml_set_rows\(ctx0, ps, pv, inp_kpool->new_pool_store\)	1	required	build_qsa_sel: the fresh pooled keys written to their store rows (mode 1 after a round trip through the rep rows' type)
+pstore	src/models/qwen4exp.cpp	(file)	pooled = ggml_view_2d\(ctx0, w, idx_dim, n_pool, ps->nb\[1\], 0\);	1	required	build_qsa_sel: the pooled keys read in place, no gather

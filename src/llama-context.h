@@ -451,6 +451,13 @@ private:
     void qsa_select_dec_count(uint32_t n_tokens, int32_t n_layers);
     void qsa_select_dec_report(const char * when) const;
 
+    // fork (round M, the decode step, LLAMA_QSA_POOLED_STORE): Basalt's pooled-key store, its mode and use counter
+    int         qsa_pstore_mode     = 0;
+    int64_t     qsa_pstore_ubatches = 0;
+    int64_t     qsa_pstore_passes   = 0;
+    void qsa_pstore_count(int32_t n_layers);
+    void qsa_pstore_report(const char * when) const;
+
     // why the automatic flash attention check turned FA off for an op with an exact KV tail (for the --kv-tail error)
     std::string fa_tail_off_reason;
 

@@ -6,6 +6,8 @@
 #include "llama-model.h"
 #include "llama-decode-step.h"
 
+#include "ggml-alloc.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -396,6 +398,96 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
 
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
 
+// fork (round M, the decode step, LLAMA_QSA_POOLED_STORE): Basalt keeps the pooled keys alone, idx_pooled with
+// max_cells / block + 2 F32 rows of idx_dim per QSA layer, and scores them in place (qsa_block_scores reads
+// pooled + b*stride). Here the same rows sit beside the cache's q8_0 rep rows, which stay: the key | gate rows still
+// re-pool after a sequence edit. kpool_pad(kv_size / kpool) rows for the pools, the padded new entries of a ubatch
+// write the scratch rows after them, so a store is never larger than Basalt's plus one ubatch's padding
+size_t llama_memory_hybrid_idx::pstore_enable(uint32_t n_ubatch, int64_t idx_dim, int mode, const char ** why) {
+    *why = nullptr;
+    if (mem_idx == nullptr || get_kpool() == 0) {
+        *why = "no k-pool indexer cache";
+        return 0;
+    }
+    if (mem_idx->get_n_seq_max() != 1) {
+        *why = "more than one sequence (n_seq_max > 1): pools shared by sequences have one rep row";
+        return 0;
+    }
+    const uint32_t kpool = get_kpool();
+    pstore_r = kpool_pad(mem_idx->get_size() / kpool);
+    pstore_s = n_ubatch / kpool + 2;
+    pstore_t.assign(LLAMA_MAX_LAYERS, nullptr);
+
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    uint32_t n_layers = 0;
+    for (int32_t il = 0; il < LLAMA_MAX_LAYERS; ++il) {
+        ggml_backend_buffer_t kb = mem_idx->layer_k_buffer(il);
+        if (kb == nullptr) {
+            continue;
+        }
+        // on the device of the layer's indexer rows, as the gather it replaces
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(kb);
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ LLAMA_MAX_LAYERS*ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context * c = ggml_init(params);
+            if (c == nullptr) {
+                *why = "no ggml context";
+                break;
+            }
+            pstore_ctxs.emplace_back(c);
+            it = ctx_map.emplace(buft, c).first;
+        }
+        ggml_tensor * t = ggml_new_tensor_2d(it->second, GGML_TYPE_F32, idx_dim, (int64_t) pstore_r + pstore_s);
+        ggml_format_name(t, "qsa_pstore_l%d", il);
+        pstore_t[il] = t;
+        ++n_layers;
+    }
+
+    size_t bytes = 0;
+    if (*why == nullptr && n_layers == 0) {
+        *why = "no indexer layer";
+    }
+    for (auto it = ctx_map.begin(); *why == nullptr && it != ctx_map.end(); ++it) {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(it->second, it->first);
+        if (buf == nullptr) {
+            *why = "the store's buffer did not allocate";
+            break;
+        }
+        // zero: a padded pool reads a row no pool wrote yet, which must be finite
+        ggml_backend_buffer_clear(buf, 0);
+        bytes += ggml_backend_buffer_get_size(buf);
+        pstore_bufs.emplace_back(buf);
+    }
+    if (*why != nullptr) {
+        pstore_t.clear();
+        pstore_bufs.clear();
+        pstore_ctxs.clear();
+        pstore_r = pstore_s = 0;
+        return 0;
+    }
+    // every pool is (re)written once the store exists: the next ubatch re-pools them all
+    mem_idx_stale_set(-1, 0);
+    pstore_mode_v = mode;
+    return bytes;
+}
+
+uint32_t llama_memory_hybrid_idx::pstore_layers() const {
+    uint32_t n = 0;
+    for (const ggml_tensor * t : pstore_t) {
+        n += t != nullptr ? 1 : 0;
+    }
+    return n;
+}
+
+ggml_tensor * llama_memory_hybrid_idx::pstore_get(int32_t il) const {
+    return pstore_mode_v > 0 && il >= 0 && (size_t) il < pstore_t.size() ? pstore_t[il] : nullptr;
+}
+
 const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_get() const {
     GGML_ASSERT(kpool_lay != nullptr);
 
@@ -671,6 +763,18 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
     return ggml_get_rows(ctx, pooled, idxs);
 }
 
+ggml_type llama_memory_hybrid_idx_context::kpool_access::pooled_type() const {
+    return pooled->type;
+}
+
+ggml_tensor * llama_memory_hybrid_idx_context::get_pstore(int32_t il) const {
+    return mem != nullptr ? mem->pstore_get(il) : nullptr;
+}
+
+int llama_memory_hybrid_idx_context::get_pstore_mode() const {
+    return mem != nullptr ? mem->pstore_mode() : 0;
+}
+
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
@@ -827,7 +931,7 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_range) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_range, ggml_tensor * new_pool_store) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
@@ -933,6 +1037,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     int32_t * nidx  = (int32_t *) new_pool_idxs->data;
     int64_t * nrep  = (int64_t *) new_pool_rep->data;
     int32_t * npos  = new_pool_pos != nullptr ? (int32_t *) new_pool_pos->data : nullptr;
+    // fork (round M, the decode step, LLAMA_QSA_POOLED_STORE): a pool's store row is its index in the one sequence
+    int64_t * nstore = nullptr;
+    if (new_pool_store != nullptr) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_store->buffer) && new_pool_store->type == GGML_TYPE_I64);
+        GGML_ASSERT(new_pool_store->ne[0] == (int64_t) n_new_g && mem->pstore_mode() > 0);
+        nstore = (int64_t *) new_pool_store->data;
+    }
 
     if (npos != nullptr) {
         std::fill(npos, npos + 4*n_new_g, 0);
@@ -963,6 +1074,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                     nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
                 }
                 nrep[i_new] = gcell(sq, rep);
+                if (nstore != nullptr) {
+                    GGML_ASSERT(s == 0 && pi < mem->pstore_rows_real());
+                    nstore[i_new] = (int64_t) pi;
+                }
                 if (npos != nullptr) {
                     // a pooled key is rotated to the M-RoPE position of its first member
                     const uint32_t c = sq.cells[j].second;
@@ -1006,6 +1121,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
             }
             nrep[i] = pad_cell;
+            if (nstore != nullptr) {
+                // a padded entry writes a scratch row past the pools', never one a pool reads
+                GGML_ASSERT(i - n_new < mem->pstore_scratch());
+                nstore[i] = (int64_t) mem->pstore_rows_real() + (i - n_new);
+            }
         }
     }
 

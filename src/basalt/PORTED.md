@@ -804,13 +804,19 @@ Round M, the decode step's kernel (`docs/development/basalt-port.md`, "Round M: 
   identity skip, then `qsa_block_topk` (its thread-block cluster form for calls of up to 16 queries), from the
   target `ggml-basalt-qsa-select` as built. The step records, the other sequences' blocks and the cell map are
   the prompt branch's glue.
+- The pooled-only indexer store (`LLAMA_QSA_POOLED_STORE`): Basalt's `idx_pooled` (`decode/layer.cpp`: max_cells /
+  block + 2 F32 rows of idx_dim per QSA layer, read in place by `qsa_block_scores` as pooled + b x stride), kept
+  by the fork's hybrid indexer memory beside its q8_0 rep rows (fork code, no Basalt file: Basalt's store is an
+  arena array, here a ggml tensor per layer). The graph writes each fresh pooled key to its pool's row and hands
+  the QSA layer a view of rows 0 .. n_pool - 1 in place of the q8_0 gather. Mode 1 stores the q8_0 values the
+  gather reads (the chain's bits), mode 2 Basalt's unrounded FP32. One sequence only.
 
 | Fork file | What it is |
 |---|---|
 | `ggml/src/ggml-cuda/basalt/glue/qsa_dec_q80.cu` | Basalt's `verify_attn` and `verify_attn_merge` with the q8_0 stage, each changed line marked `fork:`; derived from Basalt (MIT) and NInfer (Apache-2.0), written by an AI agent |
 | `ggml/src/ggml-cuda/basalt-qsa-dec.cu` | the glue of `qsadec`: the node match, the lists kernel, the launch, the use counter |
 
-Round M hooks of the decode step's kernels (the hook table's rows of `qsadec` and `seldec`):
+Round M hooks of the decode step's kernels (the hook table's rows of `qsadec`, `seldec` and `pstore`):
 
 | File | Function or place | Identifier | What it does |
 |---|---|---|---|
@@ -821,6 +827,9 @@ Round M hooks of the decode step's kernels (the hook table's rows of `qsadec` an
 | `src/llama-context.cpp`, `.h`, `src/llama-cparams.h`, `src/llama-graph.h`, `.cpp` | the constructor, `resolve_fused_ops`, `process_ubatch` | `"LLAMA_QSA_SELECT_DEC"`, `llm_fused_op_qsa_select_dec_probe`, `qsa_select_dec_count(`, `qsa_select_dec_layers` | the switch's one reader, its device check and ON line, its counter |
 | `ggml/src/ggml-cuda/basalt-qsa-select.cu` | `ggml_cuda_basalt_qsa_select` | `bk::qsa_block_scores(`, `bk::qsa_block_topk(`, `basalt_qsa_sel_dec_count(` | a call of 16 queries or fewer on Basalt's verify-path pair |
 | `tests/test-qsa-select.cpp`, `tests/test-backend-ops.cpp` | `main`, `make_test_cases_eval` | `a decode token past the top-k`, `test_qsa_select(9001, 0, 1)` | the op at decode and verify sizes |
+| `src/llama-memory-hybrid-idx.h`, `.cpp` | `pstore_enable`, `set_input_kpool` | `pstore_enable(`, `nstore[i_new] = (int64_t) pi;` | Basalt's pooled-only store per QSA layer and each new pool's row (`pstore`, opt-in) |
+| `src/models/qwen4exp.cpp` | `build_inp_kpool`, `build_qsa_sel` | `ggml_set_rows(ctx0, ps, pv, inp_kpool->new_pool_store)`, `pooled = ggml_view_2d(ctx0, w, ...)` | the pooled keys written to the store and read in place, no gather |
+| `src/llama-context.cpp`, `.h`, `src/llama-graph.h`, `.cpp` | the constructor, `process_ubatch` | `"LLAMA_QSA_POOLED_STORE"`, `qsa_pstore_count(`, `qsa_pstore_layers` | the switch's one reader, its ON line, its counter |
 
 ## Hooks in upstream-owned files
 
