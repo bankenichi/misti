@@ -757,6 +757,12 @@ Round M, the prompt read's kernels (`docs/development/basalt-port.md`, "Round M:
   (`ggml/src/ggml-cuda/basalt-qsa-select.cu`) writes Basalt's step records with the ubatch's other sequences' pools
   counted as blocks that score -inf (one sequence: Basalt's records), and maps Basalt's cells (`4b + r`, the tail's
   `4 n_bid + r`) to the cache's cells in place.
+- The PLE block (`pleprompt`): Basalt's batch PLE kernels (`native_ple_postops_body.inc`: the grouped norms and
+  gate, the normalized value rows, the dilated conv over the history with SiLU and the residual add) copied unchanged
+  into `glue/ple_batch_body.inc` and launched by `glue/ple_batch.cu` as `native_ple_postops_batch` launches them; one
+  fork kernel writes the state and the chunk's normalized rows for the fork's conv-state store (rollback slots need
+  every row), in place of Basalt's `history_batch_kernel`. They run the internal op `ggml_internal_ple_post`
+  (`basalt-ple.cu`, opt-in `GGML_CUDA_BASALT_ON=pleprompt`).
 
 | Fork file (under `ggml/src/ggml-cuda/basalt/`) | Basalt file | Changes |
 |---|---|---|
@@ -765,12 +771,15 @@ Round M, the prompt read's kernels (`docs/development/basalt-port.md`, "Round M:
 | `src/models/qwen4exp/kernels/qsa_select.cu` | `src/models/qwen4exp/kernels/qsa_select.cu` | none |
 | `src/models/qwen4exp/kernels/qsa_topk_part.cu` | `src/models/qwen4exp/kernels/qsa_topk_part.cu` | none |
 | `src/models/qwen4exp/kernels/qsa_select_wide.cu` | `src/models/qwen4exp/kernels/qsa_select_wide.cu` | none |
+| `glue/ple_batch_body.inc` | `src/models/qwen4exp/kernels/native_ple_postops_body.inc` | lines 5-10 and 60-160 only, unchanged; a provenance header |
 
 | Fork file | What it is |
 |---|---|
 | `ggml/src/ggml-cuda/basalt/glue/qsa_rows_q80.cu` | Basalt's `union_kernel` (unchanged) and its `union_attn_kernel` / `split_d_kernel` with the q8_0 stage (`union_attn_q80_kernel`, `split_d_q80_kernel`); derived from Basalt (MIT) and NInfer (Apache-2.0), written by an AI agent |
 | `ggml/src/ggml-cuda/basalt-qsa-rows.cu` | the glue of `qsarows`: the node match, the lists kernel, the launches, the use counter |
 | `ggml/src/ggml-cuda/basalt-qsa-select.cu` | the glue of `qsaselect`: the step records, the other sequences' blocks at -inf, the score windows, the cell map, the mask, the ON/OFF line and the use counter |
+| `ggml/src/ggml-cuda/basalt/glue/ple_batch.cu` | the launches of Basalt's batch PLE kernels for hidden sizes 2048 and 2560 (`ple_batch`), and the kernel that writes the conv-state rows; fork code |
+| `ggml/src/ggml-cuda/basalt-ple.cu` | the glue of `pleprompt`: the shape checks, the scratch from the pool (the chunk's rows and gates), the use counter |
 
 Round M hooks (the hook table's rows of `qsarows` and `qsaselect`):
 
@@ -783,9 +792,14 @@ Round M hooks (the hook table's rows of `qsarows` and `qsaselect`):
 | `ggml/src/ggml-cpu/ggml-cpu.c`, `ops.cpp`, `ops.h` | `ggml_compute_forward`, `ggml_get_n_tasks` | `ggml_compute_forward_qsa_select` | the CPU reference |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_compute_forward`, `ggml_backend_cuda_device_supports_op` | `ggml_cuda_basalt_qsa_select`, `ggml_cuda_basalt_qsa_select_supported` | the op on Basalt's kernels (`qsaselect`) |
 | `ggml/src/ggml-cuda/basalt-qsa-rows.cu` | `basalt_qsa_rows_mask_binary` | `GGML_OP_QSA_SELECT` | `qsarows` takes the op's mask as a binary mask |
+| `ggml/src/ggml-cuda/basalt-qsa.cu` | `ggml_cuda_basalt_qsa_attn` | `ggml_basalt_glue::qsa_rows_q80` | `qsaunion` reads a q8_0 cache in place with qsarows' kernels (no whole-cache FP16 copy) |
 | `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-context.cpp/.h` | the cparam, the fused-op probe, the counter | `qsa_select`, `LLM_FUSED_OP_QSA_SELECT`, `LLAMA_QSA_SELECT`, `qsa_select_count` | the graph switch, its ON/OFF line and its counter |
 | `src/models/qwen4exp.cpp` | `build_qsa_ids` | `ggml_qsa_select`, `ggml_qsa_select_mask` | a prompt ubatch's selection as the op |
 | `tests/test-backend-ops.cpp`, `tests/CMakeLists.txt` | the cases, the targets | `test_qsa_select`, `test-qsa-select` | the card against the CPU; the CPU against a brute force of Basalt's rule |
+| `ggml/src/ggml-cuda/internal-ops.cu`, `ggml/src/ggml-cpu/ops.cpp` | the internal-op tables | `"ggml_internal_ple_post"`, `ggml_compute_forward_internal_ple_post` | the PLE block as one op on the card (`pleprompt`) and its CPU reference |
+| `ggml/src/ggml-cuda/basalt-wgemm.cu`, `.cuh`, `ggml/src/ggml-cuda/basalt/CMakeLists.txt` | the switch table, the targets | `pleprompt`, `GGML_CUDA_BASALT_SW_PLEPROMPT`, `ggml-basalt-ple` | the switch and the target |
+| `src/models/qwen4exp.cpp` | `build_ple` | `"ggml_internal_ple_post"`, `build_conv_state_store(inp, conv_states_all, padded` | a prompt ubatch's PLE block as the op; the conv state written from its output |
+| `tests/test-backend-ops.cpp`, `tests/CMakeLists.txt` | the cases, the targets | `test_ple_post`, `test-ple-post` | the card against the CPU; the CPU against `build_ple`'s nodes |
 
 Round M, the decode step's kernel (`docs/development/basalt-port.md`, "Round M: the decode step"):
 

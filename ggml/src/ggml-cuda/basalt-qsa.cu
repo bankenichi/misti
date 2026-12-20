@@ -16,10 +16,12 @@
 //     are skipped), as a bitmap over the cells compacted in order, so a cell kept twice is read once, as the mask
 //     keeps it once. The cells are KV slots; the page table is the identity with page size 1, so Basalt's row
 //     (page * n_kv_heads + head) * page_size is the slot's row in ggml's K and V views.
-//   - The pools: an F16 cache is read in place (Basalt's FP16 mode). A quantized cache (q8_0, q4_0, ...) is turned into
-//     FP16 rows first with ggml-cuda's converter, the pass ggml-cuda's FlashAttention makes for it today
-//     (need_f16_K / need_f16_V), so the products see the same FP16 values. Basalt's INT8 mode reads its own int8
-//     layout (one FP16 scale per 64 values), not q8_0's 34-byte blocks; a q8_0 reader inside the kernel is not ported.
+//   - The pools: an F16 cache is read in place (Basalt's FP16 mode). A q8_0 cache is read in place too (round M): the
+//     same ids and steps go to the fork's q8_0 form of the union and split-D kernels (basalt/glue/qsa_rows_q80.cu,
+//     qsarows' kernels: Basalt's union_kernel unchanged, each cell's q8_0 row staged into shared memory and expanded to
+//     FP16 there), so nothing is converted and nothing grows with the context. Another quantized cache (q4_0, q4_1,
+//     q5_0, q5_1) is still turned into FP16 rows first with ggml-cuda's converter, a whole-cache pass that grows with
+//     the context (the pass ggml-cuda's FlashAttention makes for it), so the products see the same FP16 values.
 //   - The output: FP32 rows [query][head][256], FLASH_ATTN_EXT's own layout, written by the kernel (the ungated form;
 //     the graph's gate and o-projection stay ggml nodes).
 // The TOP_K_MASK node still runs (its mask is read by nothing when this path takes the attention).
@@ -40,9 +42,19 @@
 #include <cmath>
 #include <cstring>
 
+// fork (round M): qsarows' q8_0 kernels (basalt/glue/qsa_rows_q80.cu, target ggml-basalt-qsa-rows)
+namespace ggml_basalt_glue {
+uint64_t qsa_rows_q80_scratch_bytes(int64_t n_q);
+bool     qsa_rows_q80_ready();
+void     qsa_rows_q80(const float * q, const void * k, long long k_nb1, long long k_nb2, const void * v, long long v_nb1,
+                      long long v_nb2, const int32_t * ids, const int32_t * steps, int64_t cap, int64_t n_q,
+                      int64_t n_kv_heads, float * attn, void * scratch, void * stream);
+}
+
 namespace bk = basalt::kernels;
 
 static constexpr int64_t k_basalt_qsa_min_queries = 17;
+static constexpr int64_t k_basalt_qsa_q80_chunk   = 4096; // queries a q8_0 launch sequence (qsarows' bound on the scratch)
 static constexpr int     k_basalt_qsa_ids_threads = 256;
 static constexpr int64_t k_basalt_qsa_max_cap     = 4*513;           // qsa_prompt_attn_union's bound
 static constexpr int64_t k_basalt_qsa_max_cells   = (48*1024 - 256)*8; // the bitmap within 48 KiB of shared memory
@@ -285,7 +297,28 @@ bool ggml_cuda_basalt_qsa_attn(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         extra ? (const int32_t *) extra->data : nullptr, extra ? extra->nb[0]/si : 0, extra ? extra->nb[1]/si : 0,
         (int) n_top, (int) n_pick, (int) n_extra, (int) n_kv, (int) cap, ids.get(), steps.get());
 
-    // the pools: FP16 rows, the cache's own or converted
+    // q8_0: read in place by qsarows' q8_0 kernels, no FP16 copy of the cache (round M). They skip a query without a
+    // cell, so the output starts at 0 (what FlashAttention writes for a row the mask hides entirely)
+    if (K->type == GGML_TYPE_Q8_0 && ggml_basalt_glue::qsa_rows_q80_ready()) {
+        ggml_cuda_basalt_log_once("qsaunion-q80", "qsa union attention reads the q8_0 cache in place (qsarows' kernels), "
+            "%lld queries, %lld cells", (long long) n_q, (long long) n_kv);
+        CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+        const int64_t chunk = std::min(n_q, k_basalt_qsa_q80_chunk);
+        const uint64_t sq = ggml_basalt_glue::qsa_rows_q80_scratch_bytes(chunk);
+        ggml_cuda_pool_alloc<char> scratch_q(ctx.pool(), sq);
+        for (int64_t q0 = 0; q0 < n_q; q0 += chunk) {
+            const int64_t nq = std::min(chunk, n_q - q0);
+            ggml_basalt_glue::qsa_rows_q80((const float *) ((const char *) Q->data + q0*Q->nb[1]),
+                K->data, (long long) K->nb[1], (long long) K->nb[2], V->data, (long long) V->nb[1], (long long) V->nb[2],
+                ids.get() + q0*cap, steps.get() + q0*bk::kStepCount, cap, nq, n_head_kv,
+                (float *) ((char *) dst->data + q0*dst->nb[2]), scratch_q.get(), stream);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        ggml_cuda_basalt_sw_use(GGML_CUDA_BASALT_SW_QSAUNION, n_q);
+        return true;
+    }
+
+    // the pools: FP16 rows, the cache's own or converted (q4_0, q4_1, q5_0, q5_1: a whole-cache copy)
     const int64_t n_val = n_kv*n_head_kv*256;
     ggml_cuda_pool_alloc<half> k16(ctx.pool());
     ggml_cuda_pool_alloc<half> v16(ctx.pool());

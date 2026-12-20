@@ -726,3 +726,6 @@ llama_build_and_test(test-hc-mix.cpp LABEL "main behavior" LINK ggml)
 
 # fork (round M): ggml_qsa_select (Basalt's QSA prompt selection) on the CPU against a brute force of Basalt's rule
 llama_build_and_test(test-qsa-select.cpp LABEL "main behavior" LINK ggml)
+
+# fork (round M, pleprompt): the internal op ggml_internal_ple_post on the CPU against build_ple's nodes in double
+llama_build_and_test(test-ple-post.cpp LABEL "main behavior" LINK ggml)

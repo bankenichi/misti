@@ -94,6 +94,9 @@ static const basalt_sw_def k_basalt_sw[GGML_CUDA_BASALT_SW_COUNT] = {
     { "qsadec", "the cell-ids QSA attention (ggml_flash_attn_ext_rows) of a decode or verify window (1 to 16 queries) "
                 "on Basalt's verify attention (qsa_dec_attn's 8-head tensor-core kernel and its merge), q8_0 K and V "
                 "rows read in place (glue/qsa_dec_q80.cu), FlashAttention otherwise", "queries" },
+    { "pleprompt", "a prompt's PLE block after its projections (17 tokens or more, one sequence) as one op "
+                   "(ggml_internal_ple_post) on Basalt's batch PLE kernels (native_ple_postops_batch's gate_norm, "
+                   "rms_gated and conv_residual_batch kernels, glue/ple_batch.cu); the generic nodes otherwise", "tokens" },
 };
 
 static std::atomic<uint64_t> g_basalt_sw_uses[GGML_CUDA_BASALT_SW_COUNT];

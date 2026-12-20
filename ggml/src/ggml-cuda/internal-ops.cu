@@ -1,4 +1,5 @@
 #include "internal-ops.cuh"
+#include "basalt-wgemm.cuh" // fork (round M): ggml_internal_ple_post (basalt-ple.cu)
 
 #define CUDA_SAXPY_BLOCK_SIZE 256
 
@@ -43,6 +44,8 @@ struct ggml_cuda_internal_op {
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy", ggml_cuda_internal_saxpy_supported, ggml_cuda_internal_saxpy },
+    // fork (round M): a prompt's PLE block on Basalt's batch PLE kernels, opt-in pleprompt
+    { "ggml_internal_ple_post", ggml_cuda_basalt_ple_supported, ggml_cuda_basalt_ple },
 };
 
 static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tensor * op) {
