@@ -3160,10 +3160,19 @@ add); the fork runs the same block as about 25 generic nodes with IM2COL at 1.2 
 (the conv history is the fork's per-sequence conv state, written back by the graph), a CPU reference and a test, and
 it is the next piece if the named rows show it above 1 %.
 
-`qsaunion` stays off the measured path: it serves the mask path (`TOP_K_MASK` masks), which the 512k configuration
-does not use once `LLAMA_QSA_IDS=1` is set, and its whole-cache FP16 copy grows with the context. Its F16 copy is not
-removed; `qsarows` is the cell-ids path's attention. A job must not set `qsaunion` with `LLAMA_QSA_IDS=1` (no node
-would take it) nor use the mask path at 512k with `qsaunion` (the copy grows with the context).
+`qsaunion` and the mask path: `qsaunion` serves the mask path (`TOP_K_MASK` masks); with `LLAMA_QSA_IDS=1` no node
+takes it, so a job must not count on it there. Until this round it turned a q8_0 cache into a whole-cache FP16 copy
+on every prompt attention, a buffer that grows with the context. **Since round M's last commit a q8_0 cache is read
+in place** (built, not run on the card): the ids and steps `qsaunion` already builds from `TOP_K_MASK`'s inputs go to
+qsarows' q8_0 form of the union and split-D kernels (`ggml_basalt_glue::qsa_rows_q80`, Basalt's `union_kernel`
+unchanged), 4,096 queries a launch sequence, the output cleared first (the kernels skip a query without a cell).
+Scratch: the ids and steps as before plus the tiles of 4,096 queries; nothing grows with the context. The q4_0,
+q4_1, q5_0 and q5_1 caches keep the FP16 copy. With `GGML_CUDA_BASALT_LOG=1` the path prints
+`ggml_cuda_basalt: qsaunion-q80: qsa union attention reads the q8_0 cache in place ...` once; its uses count in
+`qsaunion`'s counter. So the mask path's prompt attention can go on the measured path with
+`GGML_CUDA_BASALT_ON=qsaunion` and a q8_0 cache (no `LLAMA_QSA_IDS`). Not checked on the CPU: the path exists only
+on CUDA, and `test-backend-ops` has no case for `qsaunion`; the kernels are the ones `test_qsa_rows` checks on the
+card.
 
 ## Not yet ported
 

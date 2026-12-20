@@ -783,6 +783,7 @@ Round M hooks (the hook table's rows of `qsarows` and `qsaselect`):
 | `ggml/src/ggml-cpu/ggml-cpu.c`, `ops.cpp`, `ops.h` | `ggml_compute_forward`, `ggml_get_n_tasks` | `ggml_compute_forward_qsa_select` | the CPU reference |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_compute_forward`, `ggml_backend_cuda_device_supports_op` | `ggml_cuda_basalt_qsa_select`, `ggml_cuda_basalt_qsa_select_supported` | the op on Basalt's kernels (`qsaselect`) |
 | `ggml/src/ggml-cuda/basalt-qsa-rows.cu` | `basalt_qsa_rows_mask_binary` | `GGML_OP_QSA_SELECT` | `qsarows` takes the op's mask as a binary mask |
+| `ggml/src/ggml-cuda/basalt-qsa.cu` | `ggml_cuda_basalt_qsa_attn` | `ggml_basalt_glue::qsa_rows_q80` | `qsaunion` reads a q8_0 cache in place with qsarows' kernels (no whole-cache FP16 copy) |
 | `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-context.cpp/.h` | the cparam, the fused-op probe, the counter | `qsa_select`, `LLM_FUSED_OP_QSA_SELECT`, `LLAMA_QSA_SELECT`, `qsa_select_count` | the graph switch, its ON/OFF line and its counter |
 | `src/models/qwen4exp.cpp` | `build_qsa_ids` | `ggml_qsa_select`, `ggml_qsa_select_mask` | a prompt ubatch's selection as the op |
 | `tests/test-backend-ops.cpp`, `tests/CMakeLists.txt` | the cases, the targets | `test_qsa_select`, `test-qsa-select` | the card against the CPU; the CPU against a brute force of Basalt's rule |
