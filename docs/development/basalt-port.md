@@ -3445,6 +3445,162 @@ q4_1, q5_0 and q5_1 caches keep the FP16 copy. With `GGML_CUDA_BASALT_LOG=1` the
 on CUDA, and `test-backend-ops` has no case for `qsaunion`; the kernels are the ones `test_qsa_rows` checks on the
 card.
 
+### Round M on the card (2026-12-20)
+
+Everything above that says "built without the card" ran on the card on 2026-12-20, in five queued jobs. One
+configuration only: the pack at a 524,288-token context, q8_0 KV, 1,024 MiB reserved, the control vector, the hosted
+expert op with the streamed prefill, on a 16 GB card whose other programs held 1.2 to 2.0 GB during the jobs. The
+requests are the ones of the reference run: a shallow conversation, a 150k-token read and the decode after it, a
+64-token turn on that conversation, a 13k read on it, and for a milestone arm a 350k read and the decode there. The
+Basalt row is the stored row of the reference engine on this machine, not run again. "Min free" is the least free
+memory nvidia-smi showed over the server's life, sampled every 250 ms; a row below 1,024 would be a broken reserve.
+None of the rows below broke it except where the text says so.
+
+The switches named in the arms: `ids` is `LLAMA_QSA_IDS=1`; `lend` is `LLAMA_PROMPT_LEND=1`; `PLE ahead` is
+`LLAMA_PLE_AHEAD=1`; kernel names are entries of `GGML_CUDA_BASALT_ON`; `select` is `LLAMA_QSA_SELECT=1`; `grid` is
+`LLAMA_DECODE_KV_GRID=4096`; `keep` is `LLAMA_SERVER_KEEP_SAMPLER=1`; `seldec` is `LLAMA_QSA_SELECT_DEC=1`; `pstore`
+is `LLAMA_QSA_POOLED_STORE=1`. "DFlash2" is the pack's block drafter with context rows, tap rows and the cumulative
+rule; "kept graphs" is `LLAMA_SHAPE_GRAPHS=draft,verify`. Every arm's switches were checked against their counters
+in the server log; an arm whose switch did not run is marked.
+
+**Reference and the first job (build 129d17961).**
+
+| arm | 150k read s | decode after it tok/s | 13k read s | min free MiB | note |
+|---|---|---|---|---|---|
+| Basalt (stored) | 9.0 | 281.9 | 1.08 | 1037 | 350k read 23.3 s, decode there 235.6 |
+| default flags | 52.1 | 87.7 | - | 1118 | two requests refused (fixed, see below) |
+| ids | 39.5 | 105.8 | 4.63 | 1164 | |
+| ids, lend, PLE ahead | 39.6 | 105.4 | 4.26 | 1141 | |
+| + qsarows | 26.8 | 102.6 | 3.10 | 1172 | |
+| + q8prompt, hcprompt | 27.6 | 103.7 | 2.99 | 841 for 1.0 s at load | kernels ran (2048 and 1024 uses), no gain |
+| + select | 19.2 | 91.3 | 2.10 | 1166 | |
+| DFlash2, kept graphs, seldec | 42.6 | 113.2 (68 % accepted) | 5.13 | 1126 | turn decode 164.1 |
+| stack with reserve 3,072 | 43.2 | 92.3 | 5.19 | 3154 | the larger reserve held |
+
+No MTP-only or drafter-less decode row is a result here: the decode column of the prompt arms is the target alone.
+
+**The second job (build e88c63916): the reserve's fixes.**
+
+| arm | 150k read s | decode after it tok/s | 13k read s | min free MiB | note |
+|---|---|---|---|---|---|
+| default flags | 54.9 | 86.6 | 14.78 | 1216 | all four requests answered |
+| stack, a lent chunk refused on purpose | 44.3 | 97.8 (68 %) | 5.19 | 1144 | the batch ran again from its token 8448 |
+| + select, pleprompt (no drafter) | 17.2 | 100.7 | 2.23 | 1219 | 8,719 tok/s, the fastest read measured |
+| stack, 768 MiB taken away inside a graph | - | - | - | 1250 | aborted (see below) |
+
+**The third job (build 3fc4df482): the decode arms and the whole stack.** All arms carry DFlash2.
+
+| arm | 150k read s | decode after it tok/s | accepted | shallow tok/s | turn tok/s | 13k read s | 350k read s | decode at 350k | min free MiB |
+|---|---|---|---|---|---|---|---|---|---|
+| DFlash2, ids, kept graphs | 45.1 | 106.5 | 70 % | 107.1 | 168.8 | 5.62 | - | - | 1123 |
+| + grid, keep | 43.3 | 116.6 | 71 % | 88.3 | 208.2 | 5.43 | - | - | 1139 |
+| + qsadec | 43.3 | 109.6 | 68 % | 107.5 | 175.4 | 5.49 | - | - | 1134 |
+| + pstore | 43.5 | 122.7 | 67 % | 113.2 | 162.7 | 5.40 | - | - | 1141 |
+| stack | 23.7 | 111.5 | 65 % | 116.8 | 200.8 | 2.67 | 57.7 | 90.2 | 1154 |
+| stack + seldec + pstore | 24.9 | 120.8 | 76 % | 112.7 | 192.9 | 3.39 | failed | - | 1149 |
+| stack with MTP instead | 29.6 | 100.8 | 44 % | 136.4 | 158.5 | 3.12 | - | - | 1215 |
+
+"stack" is ids, lend, PLE ahead, pooled slots (`LLAMA_ELASTIC_KV_SLOTS=1`), loan refill
+(`LLAMA_MOE_CACHE_LOAN_REFILL=1`), q8prompt, hcprompt, qsarows, pleprompt, qsadec, select, grid, keep and
+`--prompt-warmup`. In this build pleprompt did not run in the three stack arms (0 uses): any speculative type turns
+the recurrent state's replay on, and the PLE op was still excluded from that graph form. The next build takes it.
+The stack + seldec + pstore arm lost its 350k request ("failed to prepare attention ubatches", then "Context size
+has been exceeded"); the stack without those two read 350k. They stay opt-in and out of the launcher's defaults.
+
+**The fourth and fifth jobs (build e5ee4c94d): the stack with the decode-call guard in slices, the idle guard,
+pleprompt and `gdnreplay` in the speculative graph form.** All arms carry DFlash2; `gdnreplay` and `pleprompt` showed
+their counters (2,048 and 64 uses in the milestone arm).
+
+| arm | 150k read s | decode after it tok/s | accepted | shallow tok/s | turn tok/s | 13k read s | 350k read s | decode at 350k | min free MiB |
+|---|---|---|---|---|---|---|---|---|---|
+| stack + gdnreplay | 18.3 | 108.2 | 68 % | 107.1 | 207.2 | 2.15 | 49.0 | 103.1 | 1153 |
+| stack + gdnreplay + `--lazy-mode off` | 18.1 | 116.9 | 69 % | 124.7 | 255.5 | 2.07 | - | - | 1153 |
+| the same, second launch (the launcher's defaults) | 18.3 | 114.2 | 65 % | 109.5 | 198.8 | 2.13 | 51.3 | 98.7 | 1153 |
+| the launcher's defaults on the final build 6d1b06c8c | 18.0 | 122.0 | 70 % | 142.8 | 226.5 | 2.14 | - | - | 1153 |
+
+`--lazy-mode off` keeps the pack's PLE table in RAM (over 4 GiB of host memory): the PLE input of a verify ubatch
+falls from 1.02 ms to 0.006 ms. It is in the launcher's defaults. Its two launches show how far one launch's decode
+speed moves with the drafts accepted (turn decode 255.5 tok/s at 95 % accepted, 198.8 at 79 %): the decode columns
+of single launches differ by that much without any switch, so only the host timing is a firm figure for this flag.
+
+**Several slots at once** (`-np 4 -kvu`, the stack + gdnreplay, one shared 524,288-token context). Not a speed
+claim: one launch, three phases.
+
+| phase | request | read | decode tok/s |
+|---|---|---|---|
+| alone | orchestrator reads 30k | 4.07 s (7,387 tok/s) | 96.2 |
+| four at once | orchestrator turn | - | 25.5 |
+| four at once | three subagents read 8k each | 4.9 s each (1,684 tok/s) | 21.9, 21.3, 21.2 |
+| alone again | orchestrator turn | cached (39 new tokens) | 218.5 |
+
+The four requests finished in 19.2 s with the decode speeds summing to 89.8 tok/s: the slots share one stream's
+speed rather than adding to it. No request failed, the drafter stayed on in every slot, min free 1,177 MiB.
+
+Six slots (`-np 6 -kvu --kv-unified-per-slot 196608`, the launcher's largest preset, final build 6d1b06c8c): the
+orchestrator alone reads 30k in 4.02 s and decodes at 115.2 tok/s; six requests at once (its turn and five
+subagents reading 8k each) finish in 34.7 s, 12.6 to 13.9 tok/s each, 77.9 tok/s summed; the orchestrator alone
+again decodes at 211.2 tok/s on its cached conversation; min free 1,155 MiB.
+
+**The launcher on the real server** (`tools/misti`, final build): started through its API with the four-slot
+preset, the server was ready in 22 s, answered a completion (96 tokens at 97.8 tok/s), showed four slots in the
+launcher's state, and stopped in 3.1 s with exit code 0 and its port free; min free 1,181 MiB. The
+one-slot 512k preset the same way: ready in 21.5 s, a completion, stopped in 3.1 s with exit code 0.
+
+**KLD against the default path** (mean over the test text, floor 0.019; none above it). At `-ub 4096`: ids 0.015884;
+qsarows 0.015820; q8prompt + hcprompt + qsarows 0.018253; select 0.015317; pleprompt 0.016381. At `-ub 16`: grid
+0.016824; ids 0.016522; ids + grid 0.017379; qsadec 0.017076; seldec 0.016987; pstore 0.017281. The lent prompt at `-ub 2048`: 0.016644 with a 7,000 MiB expert cache
+(with 9,000 MiB the perplexity tool, which has no elastic manager, could not place its 2.1 GiB compute reserve).
+`gdnreplay` has no KLD row: the perplexity tool runs no drafter, so the replay form does not occur there; its checks
+are the CPU cases of `test-backend-ops` (36 of 36) and the answers of the card arms.
+
+**CUDA op tests on the card:** QSA_SELECT 10/10, FLASH_ATTN_EXT with a 2,304-row list 8/8.
+
+**What the card found, and what was done.**
+
+- *The default path lost requests.* A compute reserve of 1,996 MiB "does not fit the card" and the context refused
+  the request. The room hook is now on by default: a refused reserve makes the expert cache give room and tries
+  again. Checked in the second job (four of four requests).
+- *The run-again path re-ran a whole batch* over positions already stored ("Invalid input batch"). It now keeps the
+  chunks already decoded and runs the rest. Checked in the second job.
+- *Five arms aborted at load* while another program grew by about 1 GB: a zero-size registration inside a graph met
+  a card with nothing free. Tiny in-graph allocations now ask the cache first, and the guard also runs after the
+  settle and the warmup batches. Not seen again in the later jobs; not provoked again on purpose.
+- *The KV grid asserted* when the indexer's cache and the attention cache padded differently. Both pad alike now.
+  Checked in the third job (every grid arm ran).
+- *Memory taken away inside a graph* (`GGML_CUDA_CARD_TEST_STEAL=768@2000` with `LLAMA_ELASTIC_GRAPH_GUARD=1`)
+  aborted in the pool's growth with the cache still holding about 3,500 slots. The test switch had lowered only the
+  gate's reading, so the guard saw a full card's worth of room. It now lowers both, and an allocation the gate
+  refuses outside a graph asks the cache for its shortfall and is tried again. Checked on the final build
+  (6d1b06c8c): with 768 MiB taken away 2 s into the first long prompt all four requests answered (150k read 19.3 s,
+  decode after it 120.1 tok/s), the cache yielded in steps of 34 to 246 MiB, and nvidia-smi never showed less than
+  1,921 MiB free during the requests (the reserve and the 768 MiB the engine believed gone).
+- *Six slots at once aborted* in the expert cache (`moe_cache_lru::refill`, `n_lent == 0`): a prompt batch paused
+  earlier ended while another slot's streamed batch held the slots on loan. `pp_end` now leaves those entries to
+  that loan's own return. Checked on the final build: six requests at once answered, no problem line in the log.
+
+**The decode step's host side** (`LLAMA_HOST_TIMING`, third job, a verify ubatch of 2 to 16 tokens): memory apply
+0.46 ms, the PLE input 1.02 ms, the k-pool input 0.18 ms, and "guard and regrow" 1.96 ms a call with a longest call
+of 277 ms. With the decode-call guard in slices (fourth job) the guard costs 0.9 ms a call with a longest call of
+130 ms, and the cache takes its room back after a prompt in 3 to 6 slices of at most 32 MiB (63 to 247 ms in all,
+spread over the decode calls). Memory apply and the k-pool input are unchanged (0.45 and 0.17 ms).
+
+**Where the prompt read's time is** (per-op card time of the stack's 150k read at 131k to 146k depth, 498 ms a
+graph): small rows that the table does not print one by one 30.6 %; the selected-cell attention 9.8 %; the experts'
+nvfp4 chain 9.1 %; the selection op 8.5 %; the gated delta net 5.9 % on generic nodes; the HC mix 8.3 %; the PLE
+convolution's im2col 3.0 %. The reference engine keeps the small rows inside its chunk kernels.
+
+**Open after this round.**
+
+- With the drafter on, the 150k read is 18.3 s against the reference's 9.0 s and the decode after it 108 to 117
+  tok/s against 281.9. The 350k read is 49 to 51 s against 23.3 s and the decode there 99 to 103 against 235.6. The
+  13k read is 2.1 s against 1.08 s. The turn on a cached conversation is 199 to 255 tok/s against 409.8.
+- Several slots at once share one stream's speed (see the table above).
+- Two launches of the same request do not give the same tokens, with the experts on the host or on the card. Not
+  explained.
+- `a4prompt` alone is not measured (it switches the default `a4x2prompt` off).
+- The idle guard reads the card once a second without a request; its counter is in the last job's log, its
+  behaviour under a program that grows while the server idles was not provoked.
+
 ## Not yet ported
 
 - **Round B:** the adaptive tier with heat swaps and its bus budget (the card budget and the elastic KV are in, see
