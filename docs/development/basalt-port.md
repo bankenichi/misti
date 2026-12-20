@@ -3629,13 +3629,15 @@ convolution's im2col 3.0 %. The reference engine keeps the small rows inside its
 
 One job on build 6a2a01a2c (512k context, 1,024 MiB reserve, one launch an arm, the same four requests). The first
 row is the launcher's defaults before this job; each next row adds one opt-in; "every opt-in" adds all of them at
-once; the baseline is the same build and pack with no port switch and no drafter. Two launches of the same
+once; the baseline is the same build and pack with no port switch and no drafter; the llama row is the same build on
+the GGUF with only `-c 524288 -fa on -ctk q8_0 -ctv q8_0` (no fork flag, llama's own fit). Two launches of the same
 configuration differ by about 10 tok/s after the 150k read and by up to 50 tok/s on the turn (see above), so only
 the read columns resolve differences of this size.
 
 | configuration | 150k read s | decode after it | accepted | shallow | turn | 13k read s | min free MiB |
 |---|---|---|---|---|---|---|---|
 | reference engine (stored) | 9.0 | 281.9 | - | 295.0 | 409.8 | 1.08 | 1037 |
+| llama defaults on the GGUF (no fork flag, its own fit), 150k row only | 499.7 | 10.2 | - | - | - | - | 1076 |
 | baseline: no port switch, no drafter | 49.7 | 90.0 | - | 128.6 | 87.0 | 12.00 | 1225 |
 | launcher defaults (before this job) | 18.0 | 120.3 | 63 % | 146.8 | 209.9 | 2.10 | 1153 |
 | + `gdnreplaycut` | 16.7 | 130.7 | 70 % | 144.5 | 222.5 | 1.94 | 1153 |
@@ -3664,6 +3666,9 @@ and pooled-store pair lost it in an earlier job.
 - **Every opt-in at once** is not faster than the defaults with `gdnreplaycut`: `LLAMA_GDN_BASALT` takes the
   replay kernel and its cut away (no `gdnreplay` use in that arm; the window counted 2,048 uses), and the 13k read
   is 2.46 s.
+- **llama defaults on the GGUF**: ready after 139 s, the 150k read 499.7 s (the first 6k tokens took 237 s while the
+  file was read from disk; 575 tok/s after that, which would be about 260 s for the whole read), the decode after
+  it 10.2 tok/s, least free memory 1,076 MiB. The defaults with `gdnreplaycut` decode 12.8 times as fast.
 - **Against the baseline** the defaults with `gdnreplaycut` read 150k tokens 3.0 times as fast (16.7 against
   49.7 s) and 13k tokens 6.2 times as fast, decode 1.45 times as fast after the 150k read and 2.6 times as fast on
   the turn. The reference engine is still 1.9 times as fast on the 150k read and about 2.2 times on the decode after
