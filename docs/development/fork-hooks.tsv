@@ -1091,7 +1091,6 @@ graph-guard	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_card_take	\bggml_cuda_card
 alloc-room	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_card_take	bytes <= ggml_cuda_card_graph_debt\(\)	1	required	round M (the 512k job): an allocation inside a graph the card refused goes through up to GGML_CUDA_CARD_GRAPH_DEBT_MIB, given back after the graph
 alloc-room	src/llama-context.cpp	llama_context::vram_settle_final	elastic_kv->guard\(true, err\)	1	required	the guard's first reading right after the final settle
 alloc-room	src/llama-context.cpp	llama_context::decode	elastic_kv->guard\(true, err\)	1	required	a reading after every prompt batch, warm-up prompts included
-||||||| 129d17961
 pstore	src/llama-context.cpp	(file)	"LLAMA_QSA_POOLED_STORE"	1	required	round M, the decode step: Basalt's pooled-only indexer store in place of the q8_0 pooled-key gather (LLAMA_QSA_POOLED_STORE); the switch's one reader
 pstore	src/llama-context.cpp	(file)	QSA pooled-key store ON	1	required	the ON line, with the store's layers, MiB and rows
 pstore	src/llama-context.cpp	(file)	mh->pstore_enable\(cparams\.n_ubatch, hparams\.indexer_head_size,	1	required	the store allocated once the memory exists (one sequence only)
