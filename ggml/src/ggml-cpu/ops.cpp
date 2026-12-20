@@ -13918,3 +13918,158 @@ void ggml_compute_forward_lightning_indexer(
         }
     }
 }
+
+// fork (round M, the prompt read): ggml_qsa_select, Basalt's QSA prompt selection (models/qwen4exp/kernels/qsa_select.hpp,
+// qsa_topk_part.cu). The CPU reference of the CUDA path on Basalt's kernels (ggml-cuda/basalt-qsa-select.cu): the same
+// step record in the same block numbering (the pools of the ubatch's other sequences, before the token's own first
+// pool p0, are blocks that score -inf), the same 64-bit keys (score order, ties to the lower block, NaN lowest), the
+// same rule and the same cell order; the scores in FP32 (the card's scorer rounds its operands to BF16).
+
+static uint32_t qsa_select_order_bits(float s) {
+    const float v = s + 0.0f;
+    if (!(v == v)) {
+        return 0u;
+    }
+    uint32_t b;
+    memcpy(&b, &v, sizeof(b));
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+void ggml_compute_forward_qsa_select(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    if (ggml_get_op_params_i32(dst, 0) == 1) {
+        // the mask of a selection: 0 for a cell, -inf for -1
+        const ggml_tensor * ids = dst->src[0];
+        const int64_t n_list = ids->ne[0];
+        const int64_t n_rows = ids->ne[1];
+        const ggml_fp16_t keep = GGML_CPU_FP32_TO_FP16(0.0f);
+        const ggml_fp16_t drop = GGML_CPU_FP32_TO_FP16(-INFINITY);
+        for (int64_t t = ith; t < n_rows; t += nth) {
+            const int32_t * src = (const int32_t *) ((const char *) ids->data + t*ids->nb[1]);
+            ggml_fp16_t   * out = (ggml_fp16_t *) ((char *) dst->data + t*dst->nb[3]);
+            for (int64_t j = 0; j < n_list; ++j) {
+                out[j] = src[j] >= 0 ? keep : drop;
+            }
+        }
+        return;
+    }
+
+    const ggml_tensor * q          = dst->src[0];
+    const ggml_tensor * pooled     = dst->src[1];
+    const ggml_tensor * pool_range = dst->src[2];
+    const ggml_tensor * pool_idxs  = dst->src[3];
+    const ggml_tensor * tail_idxs  = dst->src[4];
+
+    const int64_t idx_dim  = q->ne[0];
+    const int64_t n_head   = q->ne[1];
+    const int64_t n_tokens = q->ne[2];
+    const int64_t kpool    = pool_idxs->ne[0];
+    const int64_t n_pool   = pool_idxs->ne[1];
+    const int64_t n_tailx  = tail_idxs->ne[0];
+    const int64_t n_kv     = ggml_get_op_params_i32(dst, 1);
+    const int64_t top_k    = ggml_get_op_params_i32(dst, 2);
+    const int64_t n_list   = dst->ne[0];
+    const int64_t w_max    = top_k + kpool - 1;
+
+    const float   * qd = (const float   *) q->data;
+    const float   * pd = (const float   *) pooled->data;
+    const int32_t * pi = (const int32_t *) pool_idxs->data;
+
+    std::vector<uint64_t> keys;
+    std::vector<int32_t>  cells;
+    std::vector<int32_t>  kept;
+
+    for (int64_t t = ith; t < n_tokens; t += nth) {
+        const float   * range = (const float   *) ((const char *) pool_range->data + t*pool_range->nb[1]);
+        const int32_t * tail  = (const int32_t *) ((const char *) tail_idxs->data  + t*tail_idxs->nb[1]);
+
+        // the token's pools p0 .. p0 + nv - 1 and its tail: the cells up to the last one that is a cell
+        const int64_t nv = std::max<int64_t>(0, (int64_t) lrintf(range[1]));
+        int64_t       p0 = std::max<int64_t>(0, (int64_t) lrintf(range[0] - 0.5f*((float) nv - 1.0f)));
+        const int64_t n_bid = std::min<int64_t>(p0 + nv, n_pool);
+        p0 = std::min(p0, n_bid);
+        int64_t n_tail = 0;
+        for (int64_t k = 0; k < n_tailx; ++k) {
+            if (tail[k] >= 0 && tail[k] < n_kv) {
+                n_tail = k + 1;
+            }
+        }
+
+        // Basalt's step record: n_kv, n_bid, width (qsa.hpp)
+        const int64_t n_kv_b = n_bid*kpool + n_tail;
+        const int64_t width  = std::min(n_kv_b, w_max);
+
+        cells.clear();
+        if (n_kv_b <= width) {
+            // every cell: the identity
+            for (int64_t c = 0; c < n_kv_b; ++c) {
+                cells.push_back((int32_t) c);
+            }
+        } else {
+            // width - tail cells from the complete blocks: K whole ones but the worst kept, which gives its first ones
+            const int64_t from_complete = width - n_tail;
+            const int64_t K          = (from_complete + kpool - 1)/kpool;
+            const int64_t last_cells = from_complete - (K - 1)*kpool;
+
+            keys.resize(n_bid);
+            const float * qt = qd + t*n_head*idx_dim;
+            for (int64_t b = 0; b < n_bid; ++b) {
+                float s = -INFINITY;
+                if (b >= p0) {
+                    s = 0.0f;
+                    const float * kb = pd + b*idx_dim;
+                    for (int64_t h = 0; h < n_head; ++h) {
+                        float d = 0.0f;
+                        ggml_vec_dot_f32((int) idx_dim, &d, 0, qt + h*idx_dim, 0, kb, 0, 1);
+                        s += d > 0.0f ? d : 0.0f;
+                    }
+                }
+                keys[b] = ((uint64_t) qsa_select_order_bits(s) << 32) | (uint64_t) (0xffffffffu - (uint32_t) b);
+            }
+            std::nth_element(keys.begin(), keys.begin() + (K - 1), keys.end(), [](uint64_t a, uint64_t b) { return a > b; });
+            const uint64_t low  = *std::min_element(keys.begin(), keys.begin() + K);
+            const int64_t  last = (int64_t) (0xffffffffu - (uint32_t) low);
+
+            kept.clear();
+            for (int64_t i = 0; i < K; ++i) {
+                kept.push_back((int32_t) (0xffffffffu - (uint32_t) keys[i]));
+            }
+            std::sort(kept.begin(), kept.end());
+            for (const int32_t b : kept) {
+                const int64_t nc = b == last ? last_cells : kpool;
+                for (int64_t k = 0; k < nc; ++k) {
+                    cells.push_back((int32_t) (b*kpool + k));
+                }
+            }
+            for (int64_t k = 0; k < n_tail; ++k) {
+                cells.push_back((int32_t) (n_bid*kpool + k));
+            }
+        }
+
+        // Basalt's cells to the cache's: block b's r-th cell is pool b's r-th member, the tail block's r-th cell the
+        // token's tail entry n_tail - 1 - r (its own cell is entry 0); the other sequences' cells and the cells that
+        // are none (outside [0, n_kv)) are -1, in place
+        int32_t * out = (int32_t *) ((char *) dst->data + t*dst->nb[1]);
+        for (int64_t j = 0; j < n_list; ++j) {
+            int32_t v = -1;
+            if (j < (int64_t) cells.size()) {
+                const int64_t c = cells[j];
+                const int64_t b = c/kpool;
+                const int64_t r = c%kpool;
+                if (b < n_bid) {
+                    v = b >= p0 ? pi[b*kpool + r] : -1;
+                } else {
+                    v = tail[n_tail - 1 - r];
+                }
+                if (v < 0 || v >= n_kv) {
+                    v = -1;
+                }
+            }
+            out[j] = v;
+        }
+    }
+}

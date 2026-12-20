@@ -20,6 +20,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "../src/llama-factored.h" // the binary-factor expert graph, as the model builds it (test_factor_experts)
+#include "test-qsa-select-problem.h" // fork (round M): ggml_qsa_select's inputs as the qwen4exp graph builds them
 
 #include <algorithm>
 #include <atomic>
@@ -13138,6 +13139,80 @@ struct test_qsa_rows : public test_case {
     }
 };
 
+// fork (round M): GGML_OP_QSA_SELECT, Basalt's QSA prompt selection (ggml_qsa_select) against the CPU reference, and its
+// mask form. The cell lists must match entry for entry: err counts the entries that differ. Integer queries and keys,
+// so the card's BF16 scorer sums them exactly and the ties resolve to the lower block on both (test-qsa-select-problem.h).
+struct test_qsa_select : public test_case {
+    const int64_t n_cells0; // cells of the ubatch's first sequence
+    const int64_t n_cells1; // of its second (0: one sequence)
+    const int64_t n_tok;    // tokens a sequence, the newest of its cells
+    const bool    mask;     // the mask form of the result
+
+    qsa_select_problem p;
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_cells0, n_cells1, n_tok, mask);
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        size_t bad = 0;
+        for (size_t i = 0; i < n; ++i) {
+            bad += a[i] != b[i] && !(std::isinf(a[i]) && std::isinf(b[i]) && std::signbit(a[i]) == std::signbit(b[i]));
+        }
+        return (double) bad;
+    }
+
+    test_qsa_select(int64_t n_cells0 = 9001, int64_t n_cells1 = 0, int64_t n_tok = 40, bool mask = false)
+        : n_cells0(n_cells0), n_cells1(n_cells1), n_tok(n_tok), mask(mask) {
+        std::vector<int64_t> cells = { n_cells0 };
+        if (n_cells1 > 0) {
+            cells.push_back(n_cells1);
+        }
+        p = qsa_select_make(cells, n_tok, 0x51e1u + (uint32_t) n_cells0, true);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, p.idx_dim, p.n_head, p.n_tokens);
+        ggml_tensor * pooled = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, p.idx_dim, 1, p.n_pool);
+        ggml_tensor * range  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, p.n_tokens);
+        ggml_tensor * pidx   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, p.kpool, p.n_pool);
+        ggml_tensor * tail   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, p.kpool - 1, p.n_tokens);
+        ggml_set_name(q, "q");
+        ggml_set_name(pooled, "pooled");
+        ggml_set_name(range, "range");
+        ggml_set_name(pidx, "pidx");
+        ggml_set_name(tail, "tail");
+
+        ggml_tensor * out = ggml_qsa_select(ctx, q, pooled, range, pidx, tail, (int) p.n_kv, (int) p.top_k, (int) p.n_list);
+        if (mask) {
+            out = ggml_qsa_select_mask(ctx, out);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name == "q") {
+                ggml_backend_tensor_set(t, p.q.data(), 0, ggml_nbytes(t));
+            } else if (name == "pooled") {
+                ggml_backend_tensor_set(t, p.pooled.data(), 0, ggml_nbytes(t));
+            } else if (name == "range") {
+                ggml_backend_tensor_set(t, p.range.data(), 0, ggml_nbytes(t));
+            } else if (name == "pidx") {
+                ggml_backend_tensor_set(t, p.pool_idxs.data(), 0, ggml_nbytes(t));
+            } else if (name == "tail") {
+                ggml_backend_tensor_set(t, p.tail_idxs.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with an indexed bias: mask[key, query] += bias[bias_idxs[key, query], head, query]
 struct test_flash_attn_ext_bias_indexed : public test_case {
     const int64_t hs;
@@ -18583,6 +18658,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_rows(16384, 2304, 64));
     test_cases.emplace_back(new test_qsa_rows(4099, 2304, 37));
     test_cases.emplace_back(new test_qsa_rows(65536, 2304, 24));
+    // fork (round M): a prompt's QSA selection (CUDA: Basalt's BF16 scorer and partitioned top-k): one sequence past the
+    // top-k, two sequences (the second's pools after the first's, its own cells fewer than the top-k), a short one (all
+    // cells), one past a top-k partition, one of several score windows, and the mask form
+    test_cases.emplace_back(new test_qsa_select(9001, 0, 40));
+    test_cases.emplace_back(new test_qsa_select(3001, 1801, 24));
+    test_cases.emplace_back(new test_qsa_select(1201, 0, 17));
+    test_cases.emplace_back(new test_qsa_select(70001, 0, 33));
+    test_cases.emplace_back(new test_qsa_select(150001, 0, 200));
+    test_cases.emplace_back(new test_qsa_select(3001, 1801, 24, true));
     // decode: one token per slice, non-f16 K/V take the vec kernel
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (int64_t n_slices : {1, 3, 8}) {

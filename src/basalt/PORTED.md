@@ -751,7 +751,12 @@ Round M, the prompt read's kernels (`docs/development/basalt-port.md`, "Round M:
   reads it).
 - The selection (`qsaselect`): Basalt's prompt selection, ported unchanged as target `ggml-basalt-qsa-select`
   (table below): `qsa_block_scores_bf16` (NInfer's BF16 block scorer, credited in Basalt's THIRD_PARTY_LICENSES),
-  `qsa_block_topk_part` (the partitioned radix top-k) and the scorers and top-k they fall back to.
+  `qsa_block_topk_part` (the partitioned radix top-k) and the scorers and top-k they fall back to. They run the fork's
+  op `GGML_OP_QSA_SELECT` (graph switch `LLAMA_QSA_SELECT=1`, with `LLAMA_QSA_IDS=1`), called as Basalt's prefill
+  calls them (`prefill/qsa.cpp`: windows of queries whose scores fit 24 MB). The glue
+  (`ggml/src/ggml-cuda/basalt-qsa-select.cu`) writes Basalt's step records with the ubatch's other sequences' pools
+  counted as blocks that score -inf (one sequence: Basalt's records), and maps Basalt's cells (`4b + r`, the tail's
+  `4 n_bid + r`) to the cache's cells in place.
 
 | Fork file (under `ggml/src/ggml-cuda/basalt/`) | Basalt file | Changes |
 |---|---|---|
@@ -765,6 +770,7 @@ Round M, the prompt read's kernels (`docs/development/basalt-port.md`, "Round M:
 |---|---|
 | `ggml/src/ggml-cuda/basalt/glue/qsa_rows_q80.cu` | Basalt's `union_kernel` (unchanged) and its `union_attn_kernel` / `split_d_kernel` with the q8_0 stage (`union_attn_q80_kernel`, `split_d_q80_kernel`); derived from Basalt (MIT) and NInfer (Apache-2.0), written by an AI agent |
 | `ggml/src/ggml-cuda/basalt-qsa-rows.cu` | the glue of `qsarows`: the node match, the lists kernel, the launches, the use counter |
+| `ggml/src/ggml-cuda/basalt-qsa-select.cu` | the glue of `qsaselect`: the step records, the other sequences' blocks at -inf, the score windows, the cell map, the mask, the ON/OFF line and the use counter |
 
 Round M hooks (the hook table's rows of `qsarows` and `qsaselect`):
 
@@ -773,6 +779,13 @@ Round M hooks (the hook table's rows of `qsarows` and `qsaselect`):
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_compute_forward` (`GGML_OP_FLASH_ATTN_EXT`) | `ggml_cuda_basalt_qsa_rows(ctx, dst)` | the cell-ids QSA attention on Basalt's union kernel, q8_0 in place (`qsarows`, opt-in) |
 | `ggml/src/ggml-cuda/basalt/CMakeLists.txt` | the targets | `ggml-basalt-qsa-rows`, `ggml-basalt-qsa-select`, `list(APPEND _basalt_targets ...)` | round M's targets linked into ggml-cuda |
 | `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `test_qsa_rows` | the union and split-D kernels against the CPU |
+| `ggml/include/ggml.h`, `ggml/src/ggml.c` | the op enum, names, constructors | `GGML_OP_QSA_SELECT`, `ggml_qsa_select`, `ggml_qsa_select_mask` | the selection as one op (appended last: no op number moves) |
+| `ggml/src/ggml-cpu/ggml-cpu.c`, `ops.cpp`, `ops.h` | `ggml_compute_forward`, `ggml_get_n_tasks` | `ggml_compute_forward_qsa_select` | the CPU reference |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_compute_forward`, `ggml_backend_cuda_device_supports_op` | `ggml_cuda_basalt_qsa_select`, `ggml_cuda_basalt_qsa_select_supported` | the op on Basalt's kernels (`qsaselect`) |
+| `ggml/src/ggml-cuda/basalt-qsa-rows.cu` | `basalt_qsa_rows_mask_binary` | `GGML_OP_QSA_SELECT` | `qsarows` takes the op's mask as a binary mask |
+| `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-context.cpp/.h` | the cparam, the fused-op probe, the counter | `qsa_select`, `LLM_FUSED_OP_QSA_SELECT`, `LLAMA_QSA_SELECT`, `qsa_select_count` | the graph switch, its ON/OFF line and its counter |
+| `src/models/qwen4exp.cpp` | `build_qsa_ids` | `ggml_qsa_select`, `ggml_qsa_select_mask` | a prompt ubatch's selection as the op |
+| `tests/test-backend-ops.cpp`, `tests/CMakeLists.txt` | the cases, the targets | `test_qsa_select`, `test-qsa-select` | the card against the CPU; the CPU against a brute force of Basalt's rule |
 
 ## Hooks in upstream-owned files
 

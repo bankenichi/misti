@@ -133,6 +133,10 @@ static bool basalt_qsa_rows_mask_binary(const ggml_tensor * mask) {
         return c != nullptr && c->op == GGML_OP_CLAMP && ggml_get_op_params_f32(c, 0) == 0.0f &&
             ggml_get_op_params_f32(c, 1) == 1.0f;
     }
+    // the selection op's mask (ggml_qsa_select_mask, LLAMA_QSA_SELECT): 0 or -inf
+    if (t->op == GGML_OP_QSA_SELECT && ggml_get_op_params_i32(t, 0) == 1) {
+        return true;
+    }
     return false;
 }
 

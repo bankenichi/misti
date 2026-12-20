@@ -154,6 +154,14 @@ static const llm_fused_op_probe llm_fused_op_qsa_ids_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// fork (round M, LLAMA_QSA_SELECT): the graph builds the selection op for ubatches of 17 tokens a sequence or more (a
+// decode or verify window keeps the generic chain), so the probe reserves 17 a sequence
+static const llm_fused_op_probe llm_fused_op_qsa_select_probe = {
+    /*.op               =*/ LLM_FUSED_OP_QSA_SELECT,
+    /*.name             =*/ "QSA selection op",
+    /*.n_tokens_per_seq =*/ 17,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -298,6 +306,22 @@ llama_context::llama_context(
             // the OFF line where the switch applies (round L review M1)
             fprintf(stderr, "llama_context: QSA selected-cell attention OFF (LLAMA_QSA_IDS unset: the mask path)\n");
             fflush(stderr);
+        }
+        // fork (round M): a prompt ubatch's selection as one op on Basalt's kernels (LLAMA_QSA_SELECT=1), on the cell-ids
+        // path only; checked against the devices in resolve_fused_ops, where the ON line follows
+        if (model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_kpool > 0) {
+            const char * es = getenv("LLAMA_QSA_SELECT");
+            if (es != nullptr && atoi(es) != 0) {
+                cparams.qsa_select = cparams.qsa_ids;
+                if (!cparams.qsa_ids) {
+                    qsa_select_off = "the cell-ids path is off (LLAMA_QSA_IDS)";
+                    fprintf(stderr, "llama_context: QSA selection op OFF (%s)\n", qsa_select_off.c_str());
+                    fflush(stderr);
+                }
+            } else {
+                fprintf(stderr, "llama_context: QSA selection op OFF (LLAMA_QSA_SELECT unset: the generic chain)\n");
+                fflush(stderr);
+            }
         }
     }
     cparams.rope_scaling_type = params.rope_scaling_type;
@@ -1132,6 +1156,9 @@ llama_context::~llama_context() {
     if (cparams.qsa_ids) {
         qsa_ids_report(" (at exit)");
     }
+    if (cparams.qsa_select) {
+        qsa_select_report(" (at exit)");
+    }
     for (int w = 0; w < 2; ++w) {
         if ((w == 0 ? shape_graphs_draft : shape_graphs_verify)) {
             shape_graphs_report(w, true);
@@ -1323,6 +1350,32 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         fprintf(stderr, "llama_context: QSA selected-cell attention %s%s%s\n", cparams.qsa_ids ? "ON" : "OFF (",
                 cparams.qsa_ids ? " (each token's selected cells by id, the indexer's scores in token windows)" :
                 qsa_ids_off.c_str(), cparams.qsa_ids ? "" : ")");
+        fflush(stderr);
+    }
+
+    // fork (round M, LLAMA_QSA_SELECT): the selection op, once, after the cell-ids path it builds on
+    if (cparams.qsa_select && !qsa_select_resolved) {
+        qsa_select_resolved = true;
+        const uint32_t n_probe = llm_fused_op_qsa_select_probe.n_tokens_per_seq*n_seqs;
+        if (!cparams.qsa_ids) {
+            cparams.qsa_select = false;
+            qsa_select_off     = "the cell-ids path is off: " + qsa_ids_off;
+        } else if (n_probe > cparams.n_ubatch) {
+            cparams.qsa_select = false;
+            qsa_select_off     = format("a ubatch of %u tokens is below the op's %u a sequence", cparams.n_ubatch,
+                                        llm_fused_op_qsa_select_probe.n_tokens_per_seq);
+        } else {
+            resolve(llm_fused_op_qsa_select_probe, cparams.qsa_select);
+            if (!cparams.qsa_select) {
+                qsa_select_off = "a device does not run ggml_qsa_select, see above";
+            }
+        }
+        if (cparams.qsa_select) {
+            fprintf(stderr, "llama_context: QSA selection op ON (a prompt ubatch's QSA selection, 17 tokens a sequence or "
+                    "more, as one ggml_qsa_select on Basalt's kernels; decode and verify windows keep the generic chain)\n");
+        } else {
+            fprintf(stderr, "llama_context: QSA selection op OFF (%s)\n", qsa_select_off.c_str());
+        }
         fflush(stderr);
     }
 
@@ -3615,6 +3668,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (res->qsa_ids_layers > 0) {
         qsa_ids_count(ubatch.n_tokens, res->qsa_ids_layers);
     }
+    // fork (round M, LLAMA_QSA_SELECT): the QSA layers whose selection was one ggml_qsa_select
+    if (res->qsa_select_layers > 0) {
+        qsa_select_count(ubatch.n_tokens, res->qsa_select_layers);
+    }
 
     ret = GGML_STATUS_SUCCESS;
 
@@ -3634,6 +3691,21 @@ void llama_context::qsa_ids_report(const char * when) const {
     // on stderr: a server's log hides the library's info lines, and a job checks the use count
     fprintf(stderr, "llama_context: QSA selected-cell attention: %lld ubatches, %lld layer passes, %lld tokens%s\n",
             (long long) qsa_ids_ubatches, (long long) qsa_ids_passes, (long long) qsa_ids_tokens, when);
+    fflush(stderr);
+}
+
+void llama_context::qsa_select_count(uint32_t n_tokens, int32_t n_layers) {
+    qsa_select_ubatches++;
+    qsa_select_passes += n_layers;
+    qsa_select_tokens += n_tokens;
+    if ((qsa_select_ubatches & (qsa_select_ubatches - 1)) == 0) {
+        qsa_select_report("");
+    }
+}
+
+void llama_context::qsa_select_report(const char * when) const {
+    fprintf(stderr, "llama_context: QSA selection op: %lld ubatches, %lld layer passes, %lld tokens%s\n",
+            (long long) qsa_select_ubatches, (long long) qsa_select_passes, (long long) qsa_select_tokens, when);
     fflush(stderr);
 }
 

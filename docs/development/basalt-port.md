@@ -2882,7 +2882,7 @@ where the width or the arm difference shows it.
 | Step | Cell-ids path (`op_ids`) | Mask path (`op_base`) | Basalt's kernel | In the fork | Ran in the arms |
 |---|---|---|---|---|---|
 | QSA attention over the selected cells | FLASH_ATTN_EXT 1,527.8 ms, 35.8 % | FLASH_ATTN_EXT 3,094.5 ms, 57.0 % | `qsa_prompt_attn_union`: the block-union kernel and the split-D fallback (`qsa_prompt_union.cu`) | mask path: `qsaunion` (round L, converts the whole cache to FP16); cell-ids path: `qsarows`, this round | no (opt-in, not set) |
-| The selection: the indexer, the top-k and the generic nodes that build the cell lists | LIGHTNING_INDEXER 369.2 ms; TOP_K 131.0 ms; the 512-wide window nodes (GET_ROWS f32 126.5, SCALE 65.5, CLAMP 56.7, ADD 54.1, LOG 53.4, ABS 52.5, SUB 51.6, CPY 43.2, REPEAT 39.3: 542.8 ms); GET_ROWS i32 78.9 ms. Together 1,121.9 ms, 26.3 % | LIGHTNING_INDEXER 310.5, TOP_K 158.5, TOP_K_MASK 58.6: 527.6 ms, 9.7 % | `qsa_block_scores_bf16` (NInfer's BF16 block scorer) then `qsa_block_topk_part` (the partitioned radix top-k), `qsa_select.cu`, `qsa_topk_part.cu` | ported unchanged this round (target `ggml-basalt-qsa-select`); the op that runs them (`GGML_OP_QSA_SELECT`, `LLAMA_QSA_SELECT=1`) is the next piece | no |
+| The selection: the indexer, the top-k and the generic nodes that build the cell lists | LIGHTNING_INDEXER 369.2 ms; TOP_K 131.0 ms; the 512-wide window nodes (GET_ROWS f32 126.5, SCALE 65.5, CLAMP 56.7, ADD 54.1, LOG 53.4, ABS 52.5, SUB 51.6, CPY 43.2, REPEAT 39.3: 542.8 ms); GET_ROWS i32 78.9 ms. Together 1,121.9 ms, 26.3 % | LIGHTNING_INDEXER 310.5, TOP_K 158.5, TOP_K_MASK 58.6: 527.6 ms, 9.7 % | `qsa_block_scores_bf16` (NInfer's BF16 block scorer) then `qsa_block_topk_part` (the partitioned radix top-k), `qsa_select.cu`, `qsa_topk_part.cu` | ported unchanged this round (target `ggml-basalt-qsa-select`); the op that runs them: `GGML_OP_QSA_SELECT`, `LLAMA_QSA_SELECT=1` (piece 2 below) | no |
 | Hyper-connection reads | HC_MIX 337.1 ms, 7.9 % | HC_MIX 344.8 ms, 6.4 % | `hc_read_f8`, `fp8_a8_gemm_f32`, `gr_up_mix_f8` (`prefill/kernels.cu`) | `hcprompt` (round L) | no (opt-in, not set) |
 | Nodes 4, 8 and 32 wide (MUL 32 85.3, SUB 4 80.2, MUL 4 57.3, MUL 8 54.0, MUL_MAT f32 2048x1 46.8, REPEAT 4 30.9) | 354.5 ms, 8.3 % | 327.7 ms, 6.0 % (MUL 32 89.0, SUB 4 69.9, MUL 4 59.3, MUL 8 51.6, MUL_MAT f32 2048x1 29.9, REPEAT 4 28.0) | not attributed: present in both paths, so not the selection; the widths match the 4 hyper-connection streams and the router | not checked against `hcprompt`'s node list yet | — |
 | The int8 projections (I8 2048x8192, 4096x2048, 2048x512, 2048x4096) | 341.2 ms, 8.0 % | 380.3 ms, 7.0 % | `q8::gemm` (`prefill/q8_gemm.cu`, per-32 activation scales) | `q8prompt` (round L, opt-in); `i8prompt` (opt-in, Basalt's `gemm_segmented`); default: `dense_sk` | `dense_sk` only (no opt-in set) |
@@ -2914,6 +2914,45 @@ the kernels with the CPU; the speed and the KLD need the 512k job's arm with the
 What needs the card: the kernels' numerics (the `test_qsa_rows` cases on CUDA, with `GGML_CUDA_BASALT_ON=qsarows`
 and `GGML_CUDA_BASALT_LOG=1`), the speed (FLASH_ATTN_EXT's row in the op timing table with and without the switch),
 and the KLD of the cell-ids path with the switch on against off.
+
+**Piece 2, `GGML_OP_QSA_SELECT` (built, CPU-checked, not run on the card).** The selection becomes one op,
+`ggml_qsa_select(q, pooled, pool_range, pool_idxs, tail_idxs, n_kv, top_k, n_list)`: I32 cell ids `[n_list, T]`, -1
+for none, and `ggml_qsa_select_mask(ids)`, the F16 mask (0 or -inf) the cell-ids attention takes beside them
+(`qsarows` reads it as a binary mask). With `LLAMA_QSA_SELECT=1` (and `LLAMA_QSA_IDS=1`) `build_qsa_ids` builds it
+for a ubatch of 17 tokens a sequence or more when the graph's list is Basalt's width (`top_k + kpool - 1` = 2,051
+cells, padded to 2,304); decode and verify windows keep the chain. On CUDA it runs Basalt's kernels as Basalt's
+prefill calls them (`prefill/qsa.cpp`): the BF16 block scorer `qsa_block_scores_bf16` (else the 3xTF32, else the
+FP32 scorer), then `qsa_block_topk_part` (else `qsa_block_topk`), on windows of queries whose scores fit 24 MB. The
+glue (`ggml/src/ggml-cuda/basalt-qsa-select.cu`) is three small kernels: Basalt's step record per query (pos, n_kv,
+n_bid, width = min(n_kv, 2,051)) in the ubatch's block numbering, where the pools of the ubatch's other sequences
+count as blocks and score -inf (with one sequence in the ubatch the records are Basalt's own); the -inf write after
+the scorer; and the map from Basalt's cells (`4b + r`, the tail's `4 n_bid + r`) to the cache's cells, in place.
+Scratch from the pool: 16 bytes a token, one window's scores (24 MB at most), the top-k's candidates (16 MiB at
+most, a smaller slice of the window at a time when they do not fit); nothing grows with the context. The CPU runs a
+reference with the same records, keys, rule and cell order, the scores in FP32.
+
+What it changes against the chain: Basalt keeps `width - tail` cells from the complete blocks, so the worst kept
+block gives only its first `width - tail - 4(K - 1)` cells, where the chain keeps 512 whole blocks and the tail. The
+op therefore keeps at most 3 cells more than the chain, all of one block, and never fewer (the CPU test checks both).
+`LLAMA_QSA_IDS_SORT` applies to the chain only; the op's lists are ascending within the blocks and the tail last.
+
+Switch and lines: `LLAMA_QSA_SELECT=1`. The context prints `llama_context: QSA selection op ON (...)` or `OFF
+(<reason>)` once, and `llama_context: QSA selection op: N ubatches, M layer passes, K tokens` at the 1st, 2nd, 4th
+... ubatch and at exit. The CUDA backend prints `ggml_cuda_basalt: qsaselect ON on device D: ...` (or `OFF on device
+D: <reason>`) at its first support check, and `ggml_cuda_basalt: qsaselect: N uses (M queries, W windows, B on the
+BF16 scorer)` at the 1st, 2nd, 4th ... use and `... uses in all` at exit. `GGML_CUDA_BASALT_OFF=qsaselect` makes the
+device refuse the op; the context's probe then turns the switch off.
+
+CPU checks: `test-qsa-select` (the CPU op against a brute force of Basalt's rule written in each token's own
+numbering with exact integer scores: one sequence below, past and well past the top-k and a top-k partition, two and
+three sequences in one ubatch, holes in the tail; 5/5 cases OK with 0 differences in the rule, the chain comparison
+and the mask) and `test-backend-ops -b CPU -o QSA_SELECT` (6/6 OK; on the card the same cases without `-b CPU`
+compare the CUDA path with the CPU, exact ids, where a near tie can differ under BF16 operands). The graph path
+itself (`build_qsa_ids` with the switch on) has not run: no model runs on the CPU here.
+
+What needs the card: the `QSA_SELECT` cases on CUDA; the op timing table's LIGHTNING_INDEXER, TOP_K, GET_ROWS and
+512-wide rows against the new QSA_SELECT row (the selection was 1,121.9 ms of the 4,269.8 ms timed on the cell-ids
+path); the KLD of the cell-ids path with the switch on against off.
 
 ## Not yet ported
 

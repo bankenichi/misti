@@ -45,6 +45,12 @@ bool ggml_cuda_basalt_qsa_attn(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // False: nothing launched, ggml-cuda's FlashAttention runs the node.
 bool ggml_cuda_basalt_qsa_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// Round M (basalt-qsa-select.cu): GGML_OP_QSA_SELECT on Basalt's prompt selection (qsa_block_scores_bf16,
+// qsa_block_topk_part), and its mask form. The op exists only where the context's switch builds it (LLAMA_QSA_SELECT).
+// The first support check on a device prints "ggml_cuda_basalt: qsaselect ON on device D: ..." or "OFF ... (reason)".
+bool ggml_cuda_basalt_qsa_select_supported(const ggml_tensor * op, int device);
+void ggml_cuda_basalt_qsa_select(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 bool ggml_cuda_basalt_sw_on(int cc, ggml_cuda_basalt_sw sw);
 
 // a use of the switch: `items` what it ran on (the columns of a product, ...)

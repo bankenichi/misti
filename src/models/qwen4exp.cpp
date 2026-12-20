@@ -1270,6 +1270,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_ids(
     const int64_t n_kv    = inp_kpool->n_kv;
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
 
+    // fork (round M, LLAMA_QSA_SELECT): a prompt ubatch's selection as one op on Basalt's kernels (ggml_qsa_select): the
+    // indexer's scores, the top-k, the cells and the tail of every token in one node, then its mask. Basalt's rule: the
+    // worst kept block may give only its first cells, so a list holds up to top_k + kpool - 1 cells besides the tail's
+    // rounding (the chain below keeps whole blocks). A decode or verify window (under 17 tokens a sequence) and a cache
+    // of fewer pools than the top-k takes keep the chain; LLAMA_QSA_IDS_SORT applies to the chain only.
+    if (cparams.qsa_select && n_tokens >= 17*(int64_t) std::max<uint32_t>(1u, ubatch.n_seqs_unq) &&
+            (int64_t) inp_kpool->n_sel == (int64_t) hparams.indexer_top_k + kpool - 1) {
+        const int64_t n_list = GGML_PAD((int64_t) inp_kpool->n_sel, 256);
+        ggml_tensor * q_c = ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q);
+        ggml_tensor * ids = ggml_qsa_select(ctx0, q_c, pooled, inp_kpool->pool_range, inp_kpool->pool_idxs,
+                inp_kpool->tail_idxs, (int) n_kv, (int) hparams.indexer_top_k, (int) n_list); // [n_list, n_tokens]
+        res->add_fused_node({LLM_FUSED_OP_QSA_SELECT, ids, il});
+        res->qsa_select_layers++;
+        cb(ids, "indexer_sel_ids", il);
+        *rows_mask = ggml_qsa_select_mask(ctx0, ids); // [n_list, 1, 1, n_tokens]
+        cb(*rows_mask, "kq_mask_qsa_rows", il);
+        return ids;
+    }
+
     // the window: 256 queries (all of a shorter ubatch), doubled up to 4,096 while it fits the chunk's budget
     int64_t win = std::min<int64_t>(n_tokens, 256);
     {

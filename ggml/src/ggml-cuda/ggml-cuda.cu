@@ -3510,6 +3510,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GDN_WINDOW:
             ggml_cuda_basalt_gdn_window(ctx, dst);
             break;
+        case GGML_OP_QSA_SELECT:
+            // round M: Basalt's QSA prompt selection (basalt-qsa-select.cu)
+            ggml_cuda_basalt_qsa_select(ctx, dst);
+            break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
             break;
@@ -5476,6 +5480,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_GDN_COMMIT:
         case GGML_OP_GDN_WINDOW:
             return ggml_cuda_basalt_gdn_window_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
+        case GGML_OP_QSA_SELECT:
+            return ggml_cuda_basalt_qsa_select_supported(op, dev_ctx->device);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_ABS:

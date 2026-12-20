@@ -1208,9 +1208,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "GDN_COMMIT",
     "GDN_WINDOW",
+
+    "QSA_SELECT",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1335,9 +1337,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "gdn_commit(s, r, rep_n)",
     "gdn_window(c, qkv, z, x, conv_w, w_alpha, w_beta, dt, a, gamma)",
+
+    "qsa_select(q, pooled, pool_range, pool_idxs, tail_idxs)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -7504,6 +7508,64 @@ struct ggml_tensor * ggml_gdn_window(
     result->src[7] = dt;
     result->src[8] = a;
     result->src[9] = gamma;
+
+    return result;
+}
+
+// ggml_qsa_select (fork, round M: Basalt's QSA prompt selection; op param 0: 0 the cell lists, 1 their mask)
+
+struct ggml_tensor * ggml_qsa_select(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * pooled,
+        struct ggml_tensor  * pool_range,
+        struct ggml_tensor  * pool_idxs,
+        struct ggml_tensor  * tail_idxs,
+        int                   n_kv,
+        int                   top_k,
+        int                   n_list) {
+    const int64_t idx_dim  = q->ne[0];
+    const int64_t n_tokens = q->ne[2];
+    const int64_t kpool    = pool_idxs->ne[0];
+    const int64_t n_pool   = pool_idxs->ne[1];
+
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && ggml_is_contiguous(q) && q->ne[3] == 1);
+    GGML_ASSERT(pooled->type == GGML_TYPE_F32 && ggml_is_contiguous(pooled) && pooled->ne[0] == idx_dim);
+    GGML_ASSERT(ggml_nrows(pooled) == n_pool);
+    GGML_ASSERT(pool_range->type == GGML_TYPE_F32 && pool_range->ne[0] == 2 && pool_range->ne[1] == n_tokens);
+    GGML_ASSERT(pool_idxs->type == GGML_TYPE_I32 && ggml_is_contiguous(pool_idxs) && ggml_nrows(pool_idxs) == n_pool);
+    GGML_ASSERT(tail_idxs->type == GGML_TYPE_I32 && ggml_is_contiguous(tail_idxs));
+    GGML_ASSERT(tail_idxs->ne[0] == kpool - 1 && tail_idxs->ne[1] == n_tokens);
+    GGML_ASSERT(kpool >= 1 && top_k >= 1 && n_kv >= 0);
+    GGML_ASSERT((int64_t) n_list >= top_k + kpool - 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_list, n_tokens);
+
+    ggml_set_op_params_i32(result, 0, 0);
+    ggml_set_op_params_i32(result, 1, n_kv);
+    ggml_set_op_params_i32(result, 2, top_k);
+
+    result->op     = GGML_OP_QSA_SELECT;
+    result->src[0] = q;
+    result->src[1] = pooled;
+    result->src[2] = pool_range;
+    result->src[3] = pool_idxs;
+    result->src[4] = tail_idxs;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_qsa_select_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ids->ne[2] == 1 && ids->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, ids->ne[0], 1, 1, ids->ne[1]);
+
+    ggml_set_op_params_i32(result, 0, 1);
+
+    result->op     = GGML_OP_QSA_SELECT;
+    result->src[0] = ids;
 
     return result;
 }
