@@ -12,6 +12,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -348,6 +349,20 @@ llama_context::llama_context(
                         "chain)\n");
                 fflush(stderr);
             }
+        }
+        // fork (round M, the decode step): Basalt's pooled-only indexer store (LLAMA_QSA_POOLED_STORE=1: the q8_0 values
+        // the gather reads; =2: Basalt's unrounded FP32), allocated once the memory exists; the ON line follows there
+        if (model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_kpool > 0) {
+            const char * ep = getenv("LLAMA_QSA_POOLED_STORE");
+            qsa_pstore_mode = ep == nullptr ? 0 : (strcmp(ep, "f32") == 0 ? 2 : atoi(ep));
+            if (qsa_pstore_mode < 0 || qsa_pstore_mode > 2) {
+                fprintf(stderr, "llama_context: QSA pooled-key store OFF (LLAMA_QSA_POOLED_STORE=%s: not 1, 2 or f32)\n", ep);
+                qsa_pstore_mode = 0;
+            } else if (qsa_pstore_mode == 0) {
+                fprintf(stderr, "llama_context: QSA pooled-key store OFF (LLAMA_QSA_POOLED_STORE unset: the q8_0 "
+                        "pooled-key gather)\n");
+            }
+            fflush(stderr);
         }
     }
     cparams.rope_scaling_type = params.rope_scaling_type;
@@ -805,6 +820,25 @@ llama_context::llama_context(
 
         memory.reset(model.create_memory(params_mem, cparams));
 
+        // fork (round M, the decode step, LLAMA_QSA_POOLED_STORE): see llama_memory_hybrid_idx::pstore_enable
+        if (qsa_pstore_mode > 0) {
+            auto * mh = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+            const char * why = mh == nullptr ? "the memory has no k-pool indexer cache" : nullptr;
+            const size_t bytes = mh != nullptr ? mh->pstore_enable(cparams.n_ubatch, hparams.indexer_head_size,
+                    qsa_pstore_mode, &why) : 0;
+            if (bytes > 0) {
+                fprintf(stderr, "llama_context: QSA pooled-key store ON (Basalt's pooled-only indexer store, idx_pooled: "
+                        "%u QSA layers, %.1f MiB, %u pool rows + %u scratch rows of %u F32 each; the QSA layers read "
+                        "the pooled keys in place, no pooled-key gather; values: %s)\n", mh->pstore_layers(),
+                        bytes/1048576.0, mh->pstore_rows_real(), mh->pstore_scratch(), (unsigned) hparams.indexer_head_size,
+                        qsa_pstore_mode == 1 ? "the q8_0 values the gather reads" : "Basalt's unrounded FP32");
+            } else {
+                fprintf(stderr, "llama_context: QSA pooled-key store OFF (%s)\n", why != nullptr ? why : "?");
+                qsa_pstore_mode = 0;
+            }
+            fflush(stderr);
+        }
+
         if (ereq) {
             for (const auto & why : ereq->refused) {
                 LLAMA_LOG_WARN("%s: elastic KV: %s\n", __func__, why.c_str());
@@ -1188,6 +1222,9 @@ llama_context::~llama_context() {
     }
     if (cparams.qsa_select_dec) {
         qsa_select_dec_report(" (at exit)");
+    }
+    if (qsa_pstore_mode > 0) {
+        qsa_pstore_report(" (at exit)");
     }
     for (int w = 0; w < 2; ++w) {
         if ((w == 0 ? shape_graphs_draft : shape_graphs_verify)) {
@@ -3779,6 +3816,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (res->qsa_select_dec_layers > 0) {
         qsa_select_dec_count(ubatch.n_tokens, res->qsa_select_dec_layers);
     }
+    // fork (round M, the decode step, LLAMA_QSA_POOLED_STORE): the QSA layers that read the pooled-key store
+    if (res->qsa_pstore_layers > 0) {
+        qsa_pstore_count(res->qsa_pstore_layers);
+    }
 
     ret = GGML_STATUS_SUCCESS;
 
@@ -3823,6 +3864,20 @@ void llama_context::qsa_select_dec_count(uint32_t n_tokens, int32_t n_layers) {
     if ((qsa_select_dec_ubatches & (qsa_select_dec_ubatches - 1)) == 0) {
         qsa_select_dec_report("");
     }
+}
+
+void llama_context::qsa_pstore_count(int32_t n_layers) {
+    qsa_pstore_ubatches++;
+    qsa_pstore_passes += n_layers;
+    if ((qsa_pstore_ubatches & (qsa_pstore_ubatches - 1)) == 0) {
+        qsa_pstore_report("");
+    }
+}
+
+void llama_context::qsa_pstore_report(const char * when) const {
+    fprintf(stderr, "llama_context: QSA pooled-key store: %lld ubatches, %lld layer passes%s\n",
+            (long long) qsa_pstore_ubatches, (long long) qsa_pstore_passes, when);
+    fflush(stderr);
 }
 
 void llama_context::qsa_select_dec_report(const char * when) const {

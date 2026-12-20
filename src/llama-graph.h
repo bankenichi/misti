@@ -1260,6 +1260,7 @@ public:
     int32_t                    qsa_ids_layers  = 0;       // fork: the QSA layers that attend through their selection ids (cparams.qsa_ids)
     int32_t                    qsa_select_layers = 0;     // fork (round M): those whose selection is one ggml_qsa_select (cparams.qsa_select)
     int32_t                    qsa_select_dec_layers = 0; // fork (round M, the decode step): those of a decode window (cparams.qsa_select_dec)
+    int32_t                    qsa_pstore_layers = 0;     // fork (round M, the decode step): those reading the pooled-key store (LLAMA_QSA_POOLED_STORE)
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;

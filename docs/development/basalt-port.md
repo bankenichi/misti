@@ -3026,6 +3026,16 @@ kept sampler had put 114 of them on a kept entry against 106 without it. What th
 kernel's split of a longer KV length, which can round the sum another way even on the mask path. The job's KLD arms at
 a decode's ubatch (`-ub 16`, the grid alone and with the QSA ids) measure it against the same 0.019 floor.
 
+**The grid's crash on the card, and its fix.** The 512k job at the merge (one512_m9, build 129d17961) stopped every
+arm with the grid at the first decode after a read past the elastic KV's backed cells (`dec_grid_keep` after the 13k
+read; the stacks and the profile arms after the 150k read) on the qwen4exp graph's assert that the indexer cache's
+`n_kv` equals the attention cache's. Each cache capped the grid at its own backed cells: the attention cache's are
+the elastic KV's (165,632 of 524,288 in `dec_grid_keep`), the indexer cache's another count, so a length padded past
+the attention cache's backed cells came out as two lengths. The fix: the hybrid indexer memory puts both caches on
+the smaller cap after both apply (`grid_cap`, `grid_recap` on `llama_kv_cache_context`), within the backed cells of
+each. Not reproduced on the CPU: the CPU checks run without the elastic KV, where both caps are the cache size and
+the fix changes nothing; the card job's grid arms are its check.
+
 The CPU tests of the features this round touches: `test-elastic-arena`, `test-moe-cache-loan` and
 `test-dflash2-vocab` pass; `test-moe-host` and `test-basalt-dense` skip without a device.
 

@@ -1005,7 +1005,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos, pool_range);
+                              ubatch, new_pool_pos, pool_range, new_pool_store);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -1040,6 +1040,7 @@ public:
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+    ggml_tensor * new_pool_store = nullptr; // I64 [n_new] (fork, LLAMA_QSA_POOLED_STORE): each new pooled key's store row
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -1099,6 +1100,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // one scatter row per new pool, each a distinct rep row (see kpool_build_state)
     inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, inp->n_new);
     ggml_set_input(inp->new_pool_rep);
+    // fork (round M, the decode step, LLAMA_QSA_POOLED_STORE): the same pooled keys' rows in Basalt's pooled-key store
+    if (mctx_hyb->get_pstore_mode() > 0) {
+        inp->new_pool_store = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, inp->n_new);
+        ggml_set_input(inp->new_pool_store);
+    }
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
 
@@ -1156,7 +1162,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+    ggml_tensor * pooled = nullptr;
+    // fork (round M, the decode step, LLAMA_QSA_POOLED_STORE): Basalt's pooled-only store, idx_pooled: the fresh keys
+    // also go to their pool's row (the one sequence's pool index), and the layer reads rows 0 .. n_pool - 1 in place, as
+    // Basalt's qsa_block_scores reads pooled + b*stride; no gather. The padded pools read rows no pool of this ubatch
+    // owns, finite, and invisible as the gather's dummy rows are. Mode 1 stores the q8_0 values the gather reads (a
+    // round trip through the rep rows' type), mode 2 Basalt's unrounded FP32
+    if (ggml_tensor * ps = inp_kpool->new_pool_store != nullptr ? mctx_hyb->get_pstore(il) : nullptr) {
+        GGML_ASSERT(ps->ne[0] == idx_dim && ps->ne[1] >= n_pool);
+        ggml_tensor * pv = pooled_new;
+        if (mctx_hyb->get_pstore_mode() == 1 && kpool_cache.pooled_type() != GGML_TYPE_F32) {
+            pv = ggml_cpy(ctx0, pv, ggml_new_tensor_2d(ctx0, kpool_cache.pooled_type(), idx_dim, n_new));
+            pv = ggml_cpy(ctx0, pv, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_new));
+        }
+        ggml_tensor * w = ggml_set_rows(ctx0, ps, pv, inp_kpool->new_pool_store);
+        ggml_build_forward_expand(gf, w);
+        pooled = ggml_view_2d(ctx0, w, idx_dim, n_pool, ps->nb[1], 0);
+        res->qsa_pstore_layers++;
+    } else {
+        pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+    }
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 

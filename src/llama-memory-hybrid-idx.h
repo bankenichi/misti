@@ -81,6 +81,18 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
+    // fork (round M, the decode step, LLAMA_QSA_POOLED_STORE): Basalt's pooled-only indexer store (its idx_pooled), one
+    // F32 row per pool in the sequence's order for each QSA layer, written beside the q8_0 rep row, so the QSA layers
+    // read the pooled keys in place instead of gathering them. One sequence only (n_seq_max 1): pools shared by
+    // sequences have one rep row. mode 1 stores the q8_0 values the gather reads, mode 2 Basalt's unrounded FP32.
+    // Returns the bytes allocated, 0 with *why set when it stays off
+    size_t pstore_enable(uint32_t n_ubatch, int64_t idx_dim, int mode, const char ** why);
+    int           pstore_mode() const { return pstore_mode_v; }
+    uint32_t      pstore_rows_real() const { return pstore_r; }    // rows the pools use, pstore_scratch() rows follow
+    uint32_t      pstore_scratch() const { return pstore_s; }      // rows the padded new entries write
+    uint32_t      pstore_layers() const;
+    ggml_tensor * pstore_get(int32_t il) const;                    // F32 [idx_dim, rows], null when off or no QSA layer
+
     // layer-major prompt order: the hybrid's parts and the indexer cache replay (the k-pool layout is kept per ubatch)
     bool supports_replay() const override;
 
@@ -143,6 +155,14 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+    // fork (round M, the decode step, LLAMA_QSA_POOLED_STORE): see pstore_enable
+    int      pstore_mode_v = 0;
+    uint32_t pstore_r      = 0;
+    uint32_t pstore_s      = 0;
+    std::vector<ggml_tensor *>           pstore_t; // by layer id
+    std::vector<ggml_context_ptr>        pstore_ctxs;
+    std::vector<ggml_backend_buffer_ptr> pstore_bufs;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -152,6 +172,7 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        ggml_type     pooled_type() const; // fork (LLAMA_QSA_POOLED_STORE): the type the rep rows hold
 
     private:
         friend class llama_memory_hybrid_idx_context;
@@ -211,14 +232,18 @@ public:
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
+    // fork (round M, the decode step, LLAMA_QSA_POOLED_STORE): the pooled-key store of layer il, null when off
+    ggml_tensor * get_pstore(int32_t il) const;
+    int           get_pstore_mode() const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     // pool_range (F32 [2, n_tokens], fork, LLAMA_QSA_IDS): in place of pool_mask (then null), each token's visible pools
     // as their centre p0 + (nv - 1)/2 and their count nv, the range [p0, p0 + nv) of the pool_mask row
+    // new_pool_store (I64 [n_new], fork, LLAMA_QSA_POOLED_STORE): each new pooled key's row in the pooled-key store
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
-                         ggml_tensor * pool_range = nullptr) const;
+                         ggml_tensor * pool_range = nullptr, ggml_tensor * new_pool_store = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

@@ -4660,7 +4660,12 @@ bool llama_kv_cache_context::apply() {
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
     // fork (round M, LLAMA_DECODE_KV_GRID): a decode-sized ubatch's lengths on a coarser grid, within the backed cells
+    // (a memory of several caches then puts them all on the smallest cap, see grid_recap)
+    grid_g         = 0;
+    grid_n_kv      = n_kv;
+    grid_n_kv_rows = n_kv_rows;
     if (const uint32_t g = llama_decode_kv_grid(ubatches[i_cur].n_tokens); g > 0) {
+        grid_g = g;
         const uint32_t cap = kv->elastic_cap(kv->get_size());
         const uint32_t n_kv_base = n_kv;
         n_kv      = llama_decode_kv_grid_pad(n_kv, 256, g, cap);
@@ -4678,6 +4683,18 @@ bool llama_kv_cache_context::apply() {
     }
 
     return true;
+}
+
+uint32_t llama_kv_cache_context::grid_cap() const {
+    return grid_g > 0 ? kv->elastic_cap(kv->get_size()) : 0;
+}
+
+void llama_kv_cache_context::grid_recap(uint32_t cap) {
+    if (grid_g == 0) {
+        return;
+    }
+    n_kv      = llama_decode_kv_grid_pad(grid_n_kv, 256, grid_g, cap);
+    n_kv_rows = grid_n_kv_rows > 0 ? llama_decode_kv_grid_pad(grid_n_kv_rows, 256, grid_g, cap) : 0;
 }
 
 bool llama_kv_cache_context::replay_save() {

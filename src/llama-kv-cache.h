@@ -653,6 +653,12 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
 
+    // fork (round M, LLAMA_DECODE_KV_GRID): the grid's cap for this ubatch (the cache's backed cells), 0 when the
+    // ubatch is off the grid; grid_recap puts the lengths back on the grid under another cap, so the caches of one
+    // memory (the hybrid indexer's attention and indexer caches) pad a ubatch alike
+    uint32_t grid_cap() const;
+    void     grid_recap(uint32_t cap);
+
     // TurboQuant rotation accessors
     ggml_tensor * get_turbo_rotation() const;
     ggml_tensor * get_turbo_rotation_inv() const;
@@ -746,4 +752,9 @@ private:
 
     // fork (layer-major prompt): n_kv and n_kv_rows of each applied ubatch
     std::vector<std::pair<int32_t, uint32_t>> replay_n;
+
+    // fork (round M, LLAMA_DECODE_KV_GRID): the applied ubatch's grid step bound and its lengths before the grid
+    uint32_t grid_g         = 0;
+    uint32_t grid_n_kv      = 0;
+    uint32_t grid_n_kv_rows = 0;
 };

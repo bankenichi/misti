@@ -1785,6 +1785,7 @@ void llm_graph_result::reset() {
     qsa_ids_layers  = 0;
     qsa_select_layers = 0;
     qsa_select_dec_layers = 0;
+    qsa_pstore_layers = 0;
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();

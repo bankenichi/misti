@@ -1024,6 +1024,9 @@ decode-step	src/CMakeLists.txt	(file)	llama-decode-step\.cpp	1	required	round M:
 decode-step	src/llama-kv-cache.cpp	(file)	#include "llama-decode-step\.h"	1	required	
 decode-step	src/llama-kv-cache.cpp	(file)	llama_decode_kv_grid\(ubatches\[i_cur\]\.n_tokens\)	1	required	apply(): a decode-sized ubatch's n_kv on the grid, within the backed cells
 decode-step	src/llama-kv-cache.cpp	(file)	llama_decode_kv_grid_pad\(n_kv, 256, g, cap\)	1	required	the grid follows the length: a power-of-two multiple of 256 within 1/16 of it, at most the switch's cells
+decode-step	src/llama-kv-cache.cpp	(file)	void llama_kv_cache_context::grid_recap\(uint32_t cap\)	1	required	the lengths put back on the grid under another cap (a memory of several caches pads a ubatch alike)
+decode-step	src/llama-kv-cache.h	(file)	uint32_t grid_cap\(\) const;	1	required	
+decode-step	src/llama-memory-hybrid-idx.cpp	(file)	ki->grid_recap\(std::min\(ca, ci\)\);	1	required	the attention and indexer caches on the smaller grid cap: the elastic KV backs them differently, and the indexer cache must track the attention cache cell for cell
 decode-step	src/llama-memory-hybrid-idx.cpp	(file)	#include "llama-decode-step\.h"	1	required	
 decode-step	src/llama-memory-hybrid-idx.cpp	(file)	llama_decode_kv_grid\(ubatch\.n_tokens\); g > 0 && kpool_pad\(st\.n_pool_ub\) >= n_top	1	required	kpool_build_state: the pool count on the grid only at or past the top-k budget (the ids path's picks stay the same bits)
 decode-step	src/llama-memory-hybrid-idx.cpp	(file)	st\.n_pool_g > 0 \? st\.n_pool_g : kpool_pad\(st\.n_pool_ub\)	1	required	get_n_kpool: the graph's pool count
@@ -1088,3 +1091,19 @@ graph-guard	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_card_take	\bggml_cuda_card
 alloc-room	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_card_take	bytes <= ggml_cuda_card_graph_debt\(\)	1	required	round M (the 512k job): an allocation inside a graph the card refused goes through up to GGML_CUDA_CARD_GRAPH_DEBT_MIB, given back after the graph
 alloc-room	src/llama-context.cpp	llama_context::vram_settle_final	elastic_kv->guard\(true, err\)	1	required	the guard's first reading right after the final settle
 alloc-room	src/llama-context.cpp	llama_context::decode	elastic_kv->guard\(true, err\)	1	required	a reading after every prompt batch, warm-up prompts included
+||||||| 129d17961
+pstore	src/llama-context.cpp	(file)	"LLAMA_QSA_POOLED_STORE"	1	required	round M, the decode step: Basalt's pooled-only indexer store in place of the q8_0 pooled-key gather (LLAMA_QSA_POOLED_STORE); the switch's one reader
+pstore	src/llama-context.cpp	(file)	QSA pooled-key store ON	1	required	the ON line, with the store's layers, MiB and rows
+pstore	src/llama-context.cpp	(file)	mh->pstore_enable\(cparams\.n_ubatch, hparams\.indexer_head_size,	1	required	the store allocated once the memory exists (one sequence only)
+pstore	src/llama-context.cpp	(file)	\bqsa_pstore_count\(	2	required	the use counter (definition and call)
+pstore	src/llama-context.h	(file)	\bqsa_pstore_report\(	1	required	
+pstore	src/llama-graph.h	(file)	\bqsa_pstore_layers\b	1	required	
+pstore	src/llama-graph.cpp	(file)	qsa_pstore_layers = 0	1	required	reset with the graph's result
+pstore	src/llama-memory-hybrid-idx.h	(file)	\bpstore_enable\(	1	required	the store's API on the hybrid indexer memory
+pstore	src/llama-memory-hybrid-idx.cpp	(file)	size_t llama_memory_hybrid_idx::pstore_enable\(	1	required	kpool_pad(cells / kpool) pool rows plus n_ubatch / kpool + 2 scratch rows of F32 per QSA layer, on the layer's indexer buffer type, zeroed
+pstore	src/llama-memory-hybrid-idx.cpp	(file)	nstore\[i_new\] = \(int64_t\) pi;	1	required	set_input_kpool: a new pool's store row is its index in the one sequence
+pstore	src/llama-memory-hybrid-idx.cpp	(file)	nstore\[i\] = \(int64_t\) mem->pstore_rows_real\(\) \+ \(i - n_new\);	1	required	a padded new entry writes a scratch row
+pstore	src/models/qwen4exp.cpp	(file)	ubatch, new_pool_pos, pool_range, new_pool_store\);	1	required	the input's store rows filled
+pstore	src/models/qwen4exp.cpp	(file)	inp->new_pool_store = ggml_new_tensor_1d	1	required	build_inp_kpool: the store rows' input when the store is on
+pstore	src/models/qwen4exp.cpp	(file)	ggml_set_rows\(ctx0, ps, pv, inp_kpool->new_pool_store\)	1	required	build_qsa_sel: the fresh pooled keys written to their store rows (mode 1 after a round trip through the rep rows' type)
+pstore	src/models/qwen4exp.cpp	(file)	pooled = ggml_view_2d\(ctx0, w, idx_dim, n_pool, ps->nb\[1\], 0\);	1	required	build_qsa_sel: the pooled keys read in place, no gather
