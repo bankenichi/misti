@@ -1191,6 +1191,55 @@ static void ggml_cuda_op_gated_delta_net_replay_impl(
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, cache, s_rep.ptr);
 }
 
+// fork (round M, gdnreplay; gated_delta_net.cuh): the replay-only launch above (no new tokens, keep), from s_in
+bool ggml_cuda_gated_delta_net_replay_state(ggml_backend_cuda_context & ctx, const ggml_tensor * dst,
+                                            const float * s_in, float * s_out) {
+    if (!ggml_gated_delta_net_has_replay(dst) || ggml_gated_delta_net_has_raw_gates(dst) ||
+            ggml_get_op_params_i32(dst, 0) != 1 || ggml_get_op_params_i32(dst, 2) != 0) {
+        return false;
+    }
+    const ggml_tensor * src_q    = dst->src[0];
+    const ggml_tensor * src_k    = dst->src[1];
+    const ggml_tensor * src_v    = dst->src[2];
+    const ggml_tensor * src_g    = dst->src[3];
+    const ggml_tensor * src_beta = dst->src[4];
+
+    const int64_t S_v    = src_v->ne[0];
+    const int64_t H      = src_v->ne[1];
+    const int64_t n_seqs = src_v->ne[3];
+    if (src_g->ne[0] == S_v || src_q->ne[3] != n_seqs) {
+        return false; // KDA gates, or q shared across sequences: not the chains gdnreplay takes
+    }
+    const int64_t neqk1 = src_q->ne[1];
+    const int64_t rq3   = 1;
+
+    gdn_replay_args rep = {};
+    rep.pk     = (const float *) dst->src[6]->data;
+    rep.pv     = (const float *) dst->src[7]->data;
+    rep.pgb    = (const float *) dst->src[8]->data;
+    rep.n_rep  = (const int32_t *) dst->src[9]->data;
+    rep.sk1    = dst->src[6]->nb[1] / sizeof(float);
+    rep.sk2    = dst->src[6]->nb[2] / sizeof(float);
+    rep.sk3    = dst->src[6]->nb[3] / sizeof(float);
+    rep.sv1    = dst->src[7]->nb[1] / sizeof(float);
+    rep.sv2    = dst->src[7]->nb[2] / sizeof(float);
+    rep.sv3    = dst->src[7]->nb[3] / sizeof(float);
+    rep.sg1    = dst->src[8]->nb[1] / sizeof(float);
+    rep.sg2    = dst->src[8]->nb[2] / sizeof(float);
+    rep.sg3    = dst->src[8]->nb[3] / sizeof(float);
+    rep.n_pend = ggml_get_op_params_i32(dst, 1);
+    rep.keep   = true; // the state after the pending tokens
+
+    launch_gated_delta_net_rep<false, false, true>((const float *) src_q->data, (const float *) src_k->data,
+        (const float *) src_v->data, (const float *) src_g->data, (const float *) src_beta->data, s_in,
+        (float *) dst->data, s_out, S_v, H, 0, n_seqs,
+        src_q->nb[1] / sizeof(float), src_q->nb[2] / sizeof(float), src_q->nb[3] / sizeof(float),
+        src_v->nb[1] / sizeof(float), src_v->nb[2] / sizeof(float), src_v->nb[3] / sizeof(float),
+        src_beta->nb[1] / sizeof(float), src_beta->nb[2] / sizeof(float), src_beta->nb[3] / sizeof(float),
+        neqk1, rq3, 1.0f / sqrtf((float) S_v), S_v * S_v * H * n_seqs, 1, rep, ctx.stream());
+    return true;
+}
+
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (ggml_gated_delta_net_has_replay(dst)) {
         ggml_cuda_op_gated_delta_net_replay_impl(ctx, dst, nullptr);

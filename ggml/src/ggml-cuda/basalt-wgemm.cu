@@ -97,6 +97,10 @@ static const basalt_sw_def k_basalt_sw[GGML_CUDA_BASALT_SW_COUNT] = {
     { "pleprompt", "a prompt's PLE block after its projections (17 tokens or more, one sequence) as one op "
                    "(ggml_internal_ple_post) on Basalt's batch PLE kernels (native_ple_postops_batch's gate_norm, "
                    "rms_gated and conv_residual_batch kernels, glue/ple_batch.cu); the generic nodes otherwise", "tokens" },
+    { "gdnreplay", "the GDN layer of a prompt chunk (more than 32 tokens, one sequence) in the replay graph a drafter "
+                   "forces (rs_replay): the kept tokens replayed into the state by ggml-cuda's replay kernel, then the "
+                   "recurrence, the closing norm and the gate on Basalt's gdn_recurrence (basalt-gdn.cu); the conv, "
+                   "the q/k norms and every store (conv window, pending inputs) stay on the generic nodes", "tokens" },
 };
 
 static std::atomic<uint64_t> g_basalt_sw_uses[GGML_CUDA_BASALT_SW_COUNT];

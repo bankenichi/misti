@@ -16,6 +16,7 @@ bool ggml_cuda_basalt_gdn_take(ggml_backend_cuda_context &, const ggml_tensor *)
 #include "basalt-wgemm.cuh"
 #include "graph.cuh"
 #include "basalt/kernels/gdn_prompt.hpp"
+#include "gated_delta_net.cuh" // fork (round M, gdnreplay): ggml_cuda_gated_delta_net_replay_state
 
 #include <cmath>
 #include <cstring>
@@ -47,6 +48,11 @@ struct chain {
     int64_t T = 0, hv = 0, C = 0;
     float eps = 0.0f;
     bk::GdnGate act = bk::GdnGate::Sigmoid;
+    // fork (round M, gdnreplay): the replay graph a drafter forces (build_conv_state_replay, build_recurrent_attn_replay):
+    // cat is [window | x] along dim 1 (hist the window [C, 3], qkv x [C, T]), cont the conv input made contiguous; the
+    // nodes from cat to the q/k norms and every store but the state's stay on ggml-cuda's ops
+    bool replay = false;
+    const ggml_tensor * cont = nullptr;
 };
 
 // the chain being run in this evaluation: recorded at its CONCAT, done at its `out`
@@ -83,17 +89,33 @@ bool same_as(const ggml_tensor * t, const ggml_tensor * of) {
 
 // The chain from the CONCAT g->nodes[i], from the ops, shapes and layouts alone (graph_optimize runs before the tensors
 // have data). False where a node differs from the pattern in basalt-gdn.cuh.
-bool match(const ggml_cgraph * g, int i, chain & m) {
+bool match(const ggml_cgraph * g, int i, chain & m, bool replay_ok) {
     const size_t fs = sizeof(float);
     const ggml_tensor * cat = g->nodes[i];
-    if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0 || cat->type != GGML_TYPE_F32 ||
-            cat->ne[2] != 1 || cat->ne[3] != 1 || cat->ne[0] < kTaps - 1 + kMinTokens || !ggml_is_contiguous(cat)) {
+    if (cat->op != GGML_OP_CONCAT || cat->type != GGML_TYPE_F32 || cat->ne[2] != 1 || cat->ne[3] != 1 ||
+            !ggml_is_contiguous(cat)) {
         return false;
     }
-    const int64_t C = cat->ne[1];
-    const int64_t T = cat->ne[0] - (kTaps - 1);
+    // fork (round M, gdnreplay): the replay graph's [window | x] along dim 1, channels first
+    const bool replay = ggml_get_op_params_i32(cat, 0) == 1;
+    if (ggml_get_op_params_i32(cat, 0) != 0 && !(replay && replay_ok)) {
+        return false;
+    }
+    const int64_t C = replay ? cat->ne[0] : cat->ne[1];
+    const int64_t W = replay ? cat->ne[1] : cat->ne[0];
+    if (W < kTaps - 1 + kMinTokens) {
+        return false;
+    }
+    const int64_t T = W - (kTaps - 1);
     const ggml_tensor * hist = cat->src[0];
     const ggml_tensor * xt   = cat->src[1];
+    if (replay) {
+        // the window [C, 3] (gathered through the window columns) and x [C, T]: a token's C values contiguous
+        if (!f32c(hist) || hist->ne[0] != C || hist->ne[1] != kTaps - 1 || ggml_nelements(hist) != (kTaps - 1)*C ||
+                !f32c(xt) || xt->ne[0] != C || xt->ne[1] != T || ggml_nelements(xt) != C*T) {
+            return false;
+        }
+    } else {
     if (!f32c(hist) || hist->ne[0] != kTaps - 1 || hist->ne[1] != C || ggml_nelements(hist) != (kTaps - 1)*C) {
         return false;
     }
@@ -101,6 +123,7 @@ bool match(const ggml_cgraph * g, int i, chain & m) {
     if (xt->type != GGML_TYPE_F32 || xt->ne[0] != T || xt->ne[1] != C || xt->ne[2] != 1 || xt->ne[3] != 1 ||
             xt->nb[1] != fs || xt->nb[0] != (size_t) C*fs) {
         return false;
+    }
     }
     // C = 2 * 16 * 128 (q, k) + hv * 128 (v)
     if (C <= 2*kHK*kS || (C - 2*kHK*kS) % kS != 0) {
@@ -119,13 +142,26 @@ bool match(const ggml_cgraph * g, int i, chain & m) {
     m.T = T;
     m.hv = hv;
     m.C = C;
+    m.replay = replay;
 
     const int end = std::min(g->n_nodes, i + kWindow);
     for (int j = i + 1; j < end && m.out == nullptr; ++j) {
         const ggml_tensor * n = g->nodes[j];
         switch (n->op) {
+            case GGML_OP_CONT: {
+                // the replay graph's conv input: [window | x] transposed and made contiguous, [3 + T, C]
+                if (!replay || m.cont || n->src[0] == nullptr || base_of(n->src[0]) != cat) {
+                    break;
+                }
+                if (!f32c(n) || n->ne[0] != W || n->ne[1] != C || n->ne[2] != 1 || n->src[0]->nb[0] != (size_t) C*fs ||
+                        n->src[0]->nb[1] != fs || offs_of(n->src[0]) != 0) {
+                    return false;
+                }
+                m.cont = n;
+                break;
+            }
             case GGML_OP_SSM_CONV: {
-                if (n->src[0] != cat) {
+                if (n->src[0] != (replay ? m.cont : cat) || n->src[0] == nullptr) {
                     break;
                 }
                 const ggml_tensor * w = n->src[1];
@@ -140,7 +176,9 @@ bool match(const ggml_cgraph * g, int i, chain & m) {
             case GGML_OP_CPY: {
                 const ggml_tensor * s = n->src[0];
                 const ggml_tensor * d = n->src[1];
-                if (base_of(s) == cat) {
+                if (base_of(s) == cat && replay) {
+                    break; // the replay graph's conv-window store stays on ggml-cuda's ops (the drafter's replay rows)
+                } else if (base_of(s) == cat) {
                     // the conv state: the last 3 columns of x into the cell
                     if (m.conv_store || s->ne[0] != kTaps - 1 || s->ne[1] != C || s->ne[2] != 1 || s->ne[3] != 1 ||
                             s->nb[1] != cat->nb[1] || offs_of(s) != (size_t) T*fs || !f32c(d) ||
@@ -217,10 +255,14 @@ bool match(const ggml_cgraph * g, int i, chain & m) {
                 const ggml_tensor * ga = n->src[3];
                 const ggml_tensor * be = n->src[4];
                 const ggml_tensor * st = n->src[5];
-                // activated scalar gates, K = 1, no replay, rows mode or raw gates, one sequence
+                // activated scalar gates, K = 1, no replay, rows mode or raw gates, one sequence; in the replay graph
+                // upstream's replay inputs, not keep (a prompt chunk: the final state is stored)
+                const bool rep_ok = replay ?
+                    ggml_gated_delta_net_has_replay(n) && ggml_get_op_params_i32(n, 2) == 0 && n->src[9] != nullptr :
+                    ggml_get_op_params_i32(n, 1) == 0 && n->src[6] == nullptr;
                 if (m.gdn || !same_as(n->src[1], m.ks) || n->type != GGML_TYPE_F32 ||
-                        ggml_get_op_params_i32(n, 0) != 1 || ggml_get_op_params_i32(n, 1) != 0 ||
-                        ggml_gated_delta_net_is_rows(n) || ggml_gated_delta_net_has_raw_gates(n) || n->src[6] != nullptr ||
+                        ggml_get_op_params_i32(n, 0) != 1 || !rep_ok ||
+                        ggml_gated_delta_net_is_rows(n) || ggml_gated_delta_net_has_raw_gates(n) ||
                         n->ne[0] != kS*hv || n->ne[1] != T + kS) {
                     return false;
                 }
@@ -282,7 +324,8 @@ bool match(const ggml_cgraph * g, int i, chain & m) {
                 break;
         }
     }
-    if (!m.conv || !m.silu || !m.qn || !m.qs || !m.kn || !m.ks || !m.gdn || !m.onorm || !m.ogamma || !m.out) {
+    if (!m.conv || !m.silu || !m.qn || !m.qs || !m.kn || !m.ks || !m.gdn || !m.onorm || !m.ogamma || !m.out ||
+            (replay && (!m.cont || m.conv_store))) {
         return false;
     }
     // Basalt takes one epsilon: the L2 norms' (rms_norm's eps/128, times 128) must be the closing norm's
@@ -317,8 +360,13 @@ bool match(const ggml_cgraph * g, int i, chain & m) {
 
 // The chain's inner tensors are read by its own nodes only, and none is a graph output.
 bool exclusive(const ggml_cgraph * g, const chain & m) {
-    const ggml_tensor * inner[] = { m.cat, m.conv, m.silu, m.qn, m.qs, m.kn, m.ks, m.gdn, m.onorm, m.ogamma, m.zact };
-    const ggml_tensor * mine[]  = { m.cat, m.conv_store, m.conv, m.silu, m.qn, m.qs, m.kn, m.ks, m.gdn, m.state_store,
+    // the replay graph (gdnreplay): the nodes up to the q/k norms run on ggml-cuda's ops, so their readers are free
+    const ggml_tensor * inner[] = { m.replay ? nullptr : m.cat, m.replay ? nullptr : m.conv, m.replay ? nullptr : m.silu,
+                                    m.replay ? nullptr : m.qn, m.replay ? nullptr : m.qs, m.replay ? nullptr : m.kn,
+                                    m.replay ? nullptr : m.ks, m.gdn, m.onorm, m.ogamma, m.zact };
+    const ggml_tensor * mine[]  = { m.replay ? nullptr : m.cat, m.conv_store, m.replay ? nullptr : m.conv,
+                                    m.replay ? nullptr : m.silu, m.replay ? nullptr : m.qn, m.replay ? nullptr : m.qs,
+                                    m.replay ? nullptr : m.kn, m.replay ? nullptr : m.ks, m.gdn, m.state_store,
                                     m.onorm, m.ogamma, m.zact, m.out };
     const ggml_tensor * lo = nullptr;
     const ggml_tensor * hi = nullptr;
@@ -392,7 +440,9 @@ bool intact(const ggml_cgraph * g, const chain & m) {
             return false;
         }
     }
-    const ggml_tensor * mine[] = { m.cat, m.conv_store, m.conv, m.silu, m.qn, m.qs, m.kn, m.ks, m.gdn, m.state_store,
+    const ggml_tensor * mine[] = { m.replay ? nullptr : m.cat, m.conv_store, m.replay ? nullptr : m.conv,
+                                   m.replay ? nullptr : m.silu, m.replay ? nullptr : m.qn, m.replay ? nullptr : m.qs,
+                                   m.replay ? nullptr : m.kn, m.replay ? nullptr : m.ks, m.gdn, m.state_store,
                                    m.onorm, m.ogamma, m.zact, m.out };
     const int from = std::min(m.i_cat, m.i_zread);
     for (int j = from + 1; j < m.i_out; ++j) {
@@ -467,12 +517,15 @@ float * basalt_state(const chain & m) {
 
 void ggml_cuda_basalt_gdn_add_alloc_deps(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
                                          ggml_backend_graph_optimize_params * params) {
-    if (!ggml_cuda_basalt_on(ggml_cuda_info().devices[ctx.device].cc, "gdnprompt")) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!ggml_cuda_basalt_on(cc, "gdnprompt")) {
         return;
     }
+    // fork (round M): the replay graph's chains only with GGML_CUDA_BASALT_ON=gdnreplay (opt-in)
+    const bool replay_ok = ggml_cuda_basalt_sw_on(cc, GGML_CUDA_BASALT_SW_GDNREPLAY);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         chain m;
-        if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !match(cgraph, i, m) || !exclusive(cgraph, m)) {
+        if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !match(cgraph, i, m, replay_ok) || !exclusive(cgraph, m)) {
             continue;
         }
         ggml_tensor * until = const_cast<ggml_tensor *>(m.out);
@@ -492,7 +545,8 @@ void ggml_cuda_basalt_gdn_reset(ggml_backend_cuda_context & ctx) {
 }
 
 bool ggml_cuda_basalt_gdn_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
-    if (!ggml_cuda_basalt_on(ggml_cuda_info().devices[ctx.device].cc, "gdnprompt")) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!ggml_cuda_basalt_on(cc, "gdnprompt")) {
         return false;
     }
     pending & p = pending_of(ctx);
@@ -501,7 +555,7 @@ bool ggml_cuda_basalt_gdn_begin(ggml_backend_cuda_context & ctx, const ggml_cgra
         return false;
     }
     chain m;
-    if (!match(cgraph, i, m) || !exclusive(cgraph, m)) {
+    if (!match(cgraph, i, m, ggml_cuda_basalt_sw_on(cc, GGML_CUDA_BASALT_SW_GDNREPLAY)) || !exclusive(cgraph, m)) {
         return false;
     }
     // 16-byte pieces of qkv, conv_w and the packets (Basalt's cp.async and float4 loads)
@@ -517,6 +571,14 @@ bool ggml_cuda_basalt_gdn_begin(ggml_backend_cuda_context & ctx, const ggml_cgra
     p.active = true;
     p.state_ready = false;
     p.m = m;
+    if (m.replay) {
+        ggml_cuda_basalt_log_once("gdnreplay", "gdn_recurrence runs the replay graph's GDN chain from %s to %s: %lld tokens, "
+            "%lld value heads, %s gate; the kept tokens replayed by ggml-cuda's replay kernel, the conv and every store on "
+            "ggml-cuda's ops", m.cat->name, m.out->name, (long long) m.T, (long long) m.hv,
+            m.act == bk::GdnGate::Sigmoid ? "sigmoid" : "SiLU");
+        // the CONCAT and the nodes up to the q/k norms run on ggml-cuda's ops
+        return false;
+    }
     ggml_cuda_basalt_log_once("gdnprompt", "gdn_recurrence runs the GDN chain from %s to %s: %lld tokens, %lld value heads, %s gate",
         m.cat->name, m.out->name, (long long) m.T, (long long) m.hv, m.act == bk::GdnGate::Sigmoid ? "sigmoid" : "SiLU");
     return true;
@@ -538,6 +600,17 @@ bool ggml_cuda_basalt_gdn_take(ggml_backend_cuda_context & ctx, const ggml_tenso
         const ggml_cuda_gated_delta_net_gather * gth = ctx.gdn_gathers().find(m.gdn);
         transpose(gth ? gth->base : (const float *) m.state->data, gth ? gth->ids : nullptr, gth ? gth->row_stride : 0,
             basalt_state(m), (int) (kS*m.hv), (int) kS, stream);
+        if (m.replay) {
+            // fork (round M, gdnreplay): the kept tokens first, by ggml-cuda's replay kernel (the op's own replay-only
+            // launch), from the initial state in the op's layout; the result in Basalt's layout as before
+            const size_t ns = (size_t) (kS*kS*m.hv);
+            ggml_cuda_pool_alloc<float> s_in(ctx.pool(), ns);
+            ggml_cuda_pool_alloc<float> s_rep(ctx.pool(), ns);
+            transpose(basalt_state(m), nullptr, 0, s_in.get(), (int) kS, (int) (kS*m.hv), stream);
+            GGML_ASSERT(ggml_cuda_gated_delta_net_replay_state(ctx, m.gdn, s_in.get(), s_rep.get()) &&
+                "gdnreplay: the GDN op has no replay the matcher took");
+            transpose(s_rep.get(), nullptr, 0, basalt_state(m), (int) (kS*m.hv), (int) kS, stream);
+        }
         p.state_ready = true;
         return true;
     }
@@ -549,7 +622,13 @@ bool ggml_cuda_basalt_gdn_take(ggml_backend_cuda_context & ctx, const ggml_tenso
         float * state = basalt_state(m);
         ggml_cuda_pool_alloc<char>  work(ctx.pool(), bk::gdn_work_bytes(T, hv));
         ggml_cuda_pool_alloc<float> hist(ctx.pool(), (size_t) ((kTaps - 1)*C));
+        if (m.replay) {
+            // the window [C, 3] (channels first) into Basalt's history [C][3]; Basalt's update of it is not stored (the
+            // graph's conv-window store wrote the cell)
+            transpose((const float *) m.hist->data, nullptr, 0, hist.get(), (int) (kTaps - 1), (int) C, stream);
+        } else {
         CUDA_CHECK(cudaMemcpyAsync(hist.get(), m.hist->data, (size_t) ((kTaps - 1)*C)*sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        }
         // the recurrence's output before the norm (BF16 [T][hv][128]) in the GDN node's rows for its own output
         bk::gdn_recurrence(state, hist.get(), (const float *) m.qkv->data, (const float *) m.conv_w->data,
             (const float *) m.gate->data, (const float *) m.beta->data, (const float *) m.z->data,
@@ -564,9 +643,21 @@ bool ggml_cuda_basalt_gdn_take(ggml_backend_cuda_context & ctx, const ggml_tenso
             CUDA_CHECK(cudaMemcpyAsync(m.conv_store->src[1]->data, hist.get(), (size_t) ((kTaps - 1)*C)*sizeof(float),
                 cudaMemcpyDeviceToDevice, stream));
         }
+        if (m.replay) {
+            ggml_cuda_basalt_sw_use(GGML_CUDA_BASALT_SW_GDNREPLAY, T);
+        }
         p.active = false;
         p.state_ready = false;
         return true;
+    }
+    if (m.replay) {
+        // the replay graph: only the state store, the closing norm and the gate are this chain's
+        for (const ggml_tensor * t : { m.state_store, m.onorm, m.ogamma, m.zact }) {
+            if (t != nullptr && node == t) {
+                return true;
+            }
+        }
+        return false;
     }
     for (const ggml_tensor * t : { m.cat, m.conv_store, m.conv, m.silu, m.qn, m.qs, m.kn, m.ks, m.state_store, m.onorm,
                                    m.ogamma, m.zact }) {

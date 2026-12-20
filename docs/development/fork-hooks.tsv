@@ -873,6 +873,14 @@ pleprompt	src/models/qwen4exp.cpp	(file)	inp->rep_cols_p	1	required	with rs_repl
 pleprompt	tests/test-backend-ops.cpp	(file)	\bnew test_ple_post\(	3	required	the card against the CPU reference
 pleprompt	tests/CMakeLists.txt	(file)	test-ple-post\.cpp	1	required	the CPU op against build_ple's nodes in double
 pleprompt	tests/test-ple-post.cpp	(file)	run_case\(2048, 17, 7u, 16\)	1	required	the replay form's gather and store views on the CPU
+gdnreplay	ggml/src/ggml-cuda/basalt-wgemm.cu	(file)	"gdnreplay"	1	required	round M: the switch (GGML_CUDA_BASALT_ON=gdnreplay, opt-in), its ON line and its use counter
+gdnreplay	ggml/src/ggml-cuda/basalt-wgemm.cuh	(file)	\bGGML_CUDA_BASALT_SW_GDNREPLAY\b	1	required	the switch's id
+gdnreplay	ggml/src/ggml-cuda/basalt-gdn.cu	(file)	ggml_cuda_basalt_sw_on\(cc, GGML_CUDA_BASALT_SW_GDNREPLAY\)	2	required	opt-in: the replay graph's chain is matched only with the switch (alloc deps and begin)
+gdnreplay	ggml/src/ggml-cuda/basalt-gdn.cu	(file)	ggml_cuda_basalt_sw_use\(GGML_CUDA_BASALT_SW_GDNREPLAY	1	required	the use counter (tokens)
+gdnreplay	ggml/src/ggml-cuda/basalt-gdn.cu	(file)	ggml_cuda_gated_delta_net_replay_state\(	1	required	the kept tokens replayed by ggml-cuda's own replay kernel before Basalt's recurrence
+gdnreplay	ggml/src/ggml-cuda/basalt-gdn.cu	(file)	case GGML_OP_CONT:	1	required	the matcher's replay-form conv input (cont(transpose([window | x])))
+gdnreplay	ggml/src/ggml-cuda/gated_delta_net.cu	(file)	bool ggml_cuda_gated_delta_net_replay_state\(	1	required	the replay-only launch of the op's replay path, exported for gdnreplay
+gdnreplay	ggml/src/ggml-cuda/gated_delta_net.cuh	(file)	bool ggml_cuda_gated_delta_net_replay_state\(	1	required	its declaration
 draft-ctx-rows	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_get_rows	ggml_compute_forward_get_rows_i8\(	1	required	the CPU gather of I8 rows (a draft head's context rows read from the target's int8 head)
 draft-ctx-rows	ggml/src/ggml-cuda/getrows.cu	ggml_cuda_get_rows_switch_src0_type	\(const int8_t \*\) src0_d	1	required	the CUDA gather of I8 rows
 draft-ctx-rows	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_GET_ROWS	GGML_TYPE_I8	1	required	CUDA takes the I8 gather (else the scheduler moves the target's head to the CPU)

@@ -19,3 +19,9 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_cuda_try_gdn_cache_fusion)
 void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                               ggml_cuda_gated_delta_net_fused_cache cache);
+
+// fork (round M, gdnreplay): the state after an op's kept pending tokens, from s_in (the op's state layout), into
+// s_out (same layout): the replay-only launch of ggml_cuda_op_gated_delta_net's replay path, unchanged. False (nothing
+// launched) for an op without a replay, a keep op, KDA gates or raw gates.
+bool ggml_cuda_gated_delta_net_replay_state(ggml_backend_cuda_context & ctx, const ggml_tensor * dst,
+                                            const float * s_in, float * s_out);
