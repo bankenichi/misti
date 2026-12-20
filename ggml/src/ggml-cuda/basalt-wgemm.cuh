@@ -33,6 +33,7 @@ enum ggml_cuda_basalt_sw {
     GGML_CUDA_BASALT_SW_HCPROMPT, // row 3: the prompt's hyper-connection reads with the residual in BF16 (basalt-hc.cu)
     GGML_CUDA_BASALT_SW_QSAROWS,  // round M: the cell-ids QSA attention on the block-union kernel, q8_0 read in place (basalt-qsa-rows.cu)
     GGML_CUDA_BASALT_SW_QSADEC,   // round M: the cell-ids QSA attention of a decode or verify window on Basalt's verify kernel (basalt-qsa-dec.cu)
+    GGML_CUDA_BASALT_SW_PLEPROMPT, // round M: a prompt's PLE block after its projections on Basalt's batch PLE kernels (basalt-ple.cu)
     GGML_CUDA_BASALT_SW_COUNT,
 };
 
@@ -56,6 +57,10 @@ bool ggml_cuda_basalt_qsa_dec(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 // The first support check on a device prints "ggml_cuda_basalt: qsaselect ON on device D: ..." or "OFF ... (reason)".
 bool ggml_cuda_basalt_qsa_select_supported(const ggml_tensor * op, int device);
 void ggml_cuda_basalt_qsa_select(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// Round M (basalt-ple.cu): the internal op ggml_internal_ple_post on Basalt's batch PLE kernels (opt-in pleprompt).
+bool ggml_cuda_basalt_ple_supported(const ggml_tensor * op);
+void ggml_cuda_basalt_ple(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_basalt_sw_on(int cc, ggml_cuda_basalt_sw sw);
 

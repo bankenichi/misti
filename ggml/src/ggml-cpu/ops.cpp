@@ -13361,6 +13361,92 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// fork (round M, the prompt read's PLE block): ggml_internal_ple_post, the CPU reference of Basalt's batch PLE kernels
+// (ggml-cuda/basalt/glue/ple_batch.cu: native_ple_postops_batch's arithmetic with Basalt's eps 1e-6). Per token and
+// stream h (4 streams of n_embd): the key and the hidden row RMS-normed with their weights, the gate
+// sigmoid(sign(s) sqrt(max(|s|, 1e-6))) of s = <key_n, query_n> / sqrt(n_embd), the gated value RMS-normed with the
+// conv norm (the normalized row); the conv of the normalized rows with taps 9, 6, 3 tokens back and this one (the state
+// before the chunk), out = hidden + (gated + silu(conv)). dst: the streams (T columns), then the state and the
+// normalized rows token-fastest ([channel][9 + T]). One thread: a reference.
+static void ggml_compute_forward_internal_ple_post(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    const ggml_tensor * key_t = dst->src[0];
+    const int64_t N = dst->src[2]->ne[0];
+    const int64_t H = 4;
+    const int64_t D = H*N;
+    const int64_t T = key_t->ne[1];
+    const int64_t HIST = 9;
+    const float eps = 1e-6f;
+
+    const float * key   = (const float *) key_t->data;
+    const float * hid   = (const float *) dst->src[1]->data;
+    const float * val   = (const float *) dst->src[2]->data;
+    const float * hist  = (const float *) dst->src[3]->data;
+    const float * gk    = (const float *) dst->src[4]->data;
+    const float * gq    = (const float *) dst->src[5]->data;
+    const float * gc    = (const float *) dst->src[6]->data;
+    const ggml_fp16_t * w = (const ggml_fp16_t *) dst->src[7]->data;
+    float * out    = (float *) dst->data;
+    float * padded = out + D*T;
+
+    std::vector<float> normed((size_t) (D*T));
+    std::vector<float> gate((size_t) (H*T));
+    const float scale = 1.0f/sqrtf((float) N);
+    auto rms = [&](auto at) {
+        float s = 0.0f;
+        for (int64_t c = 0; c < N; ++c) {
+            const float v = at(c);
+            s += v*v;
+        }
+        return 1.0f/sqrtf(s/(float) N + eps);
+    };
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t h = 0; h < H; ++h) {
+            const float * k = key + t*D + h*N;
+            const float * q = hid + t*D + h*N;
+            const float sk = rms([&](int64_t c) { return k[c]; });
+            const float sq = rms([&](int64_t c) { return q[c]; });
+            float s = 0.0f;
+            for (int64_t c = 0; c < N; ++c) {
+                s += (sk*k[c]*gk[h*N + c])*(sq*q[c]*gq[h*N + c]);
+            }
+            s *= scale;
+            const float mag  = sqrtf(fmaxf(fabsf(s), 1e-6f));
+            const float sign = (float) ((s > 0.0f) - (s < 0.0f));
+            const float g = 1.0f/(1.0f + expf(-sign*mag));
+            gate[t*H + h] = g;
+            const float * v = val + t*N;
+            const float sv = rms([&](int64_t c) { return v[c]*g; });
+            for (int64_t c = 0; c < N; ++c) {
+                normed[t*D + h*N + c] = sv*(v[c]*g)*gc[h*N + c];
+            }
+        }
+    }
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t c = 0; c < D; ++c) {
+            const float gated = val[t*N + c % N]*gate[t*H + c/N];
+            float sum = 0.0f;
+            for (int64_t k = 0; k < 4; ++k) {
+                const int64_t p = t - 9 + 3*k;
+                const float x = p >= 0 ? normed[p*D + c] : hist[c*HIST + (9 + p)];
+                sum += x*GGML_CPU_FP16_TO_FP32(w[c*4 + k]);
+            }
+            const float act = sum/(1.0f + expf(-sum));
+            out[t*D + c] = hid[t*D + c] + (gated + act);
+        }
+    }
+    const int64_t W = T + HIST;
+    for (int64_t c = 0; c < D; ++c) {
+        for (int64_t r = 0; r < W; ++r) {
+            padded[c*W + r] = r < HIST ? hist[c*HIST + r] : normed[(r - HIST)*D + c];
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -13368,6 +13454,7 @@ static const struct {
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy", ggml_compute_forward_internal_saxpy },
+    { "ggml_internal_ple_post", ggml_compute_forward_internal_ple_post }, // fork (round M): the PLE block (pleprompt)
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

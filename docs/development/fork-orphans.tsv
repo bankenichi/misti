@@ -41,6 +41,9 @@ qsaselect	ggml/src/ggml-cuda/basalt/src/models/qwen4exp/kernels/qsa_select_wide.
 qsaselect	ggml/src/ggml-cuda/basalt/include/basalt/models/qwen4exp/kernels/qsa_select.hpp	qsa_select\.hpp	required	included by Basalt's selection sources
 qsaselect	ggml/src/ggml-cuda/basalt/include/basalt/models/qwen4exp/kernels/qsa_two_pass.hpp	qsa_two_pass\.hpp	required	included by qsa_select.cu
 qsaselect	ggml/src/ggml-cuda/basalt-qsa-select.cu	ggml_cuda_basalt_qsa_select\b	required	compiled by ggml-cuda's source glob; called from ggml-cuda.cu
+pleprompt	ggml/src/ggml-cuda/basalt-ple.cu	ggml_cuda_basalt_ple\b	required	compiled by ggml-cuda's source glob; called from internal-ops.cu
+pleprompt	ggml/src/ggml-cuda/basalt/glue/ple_batch.cu	ple_batch\.cu	required	compiled by ggml/src/ggml-cuda/basalt/CMakeLists.txt (ggml-basalt-ple)
+pleprompt	ggml/src/ggml-cuda/basalt/glue/ple_batch_body.inc	ple_batch_body\.inc	required	included by glue/ple_batch.cu
 mtp-nextn	common/speculative-mtp-rule.h	speculative-mtp-rule\.h	required	included by common/speculative.cpp and tests/test-mtp-chain.cpp
 host-upload	ggml/src/ggml-cuda/host-upload.cu,ggml/src/ggml-cuda/host-upload.cuh	host-upload\.cuh	required	included by ggml-cuda.cu
 elastic-kv	ggml/src/ggml-cuda/basalt-elastic.cu,ggml/src/ggml-cuda/basalt-elastic.cuh	basalt-elastic\.cuh	required	included by ggml-cuda.cu

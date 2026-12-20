@@ -858,6 +858,19 @@ qsaselect	tests/CMakeLists.txt	(file)	test-qsa-select\.cpp	1	required	the CPU re
 qsaselect	tests/test-backend-ops.cpp	(file)	#include "test-qsa-select-problem\.h"	1	required	the shared problem builder (also included by tests/test-qsa-select.cpp)
 cuda-op-timing	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_op_timing	"GGML_CUDA_OP_TIMING_NAMES"	1	required	round M: the key also names the node (its name without the layer suffix)
 qsaunion	ggml/src/ggml-cuda/basalt-qsa.cu	ggml_cuda_basalt_qsa_attn	ggml_basalt_glue::qsa_rows_q80\(	1	required	round M: a q8_0 cache read in place by qsarows' kernels (no whole-cache FP16 copy)
+pleprompt	ggml/src/ggml-cuda/basalt-wgemm.cu	(file)	"pleprompt"	1	required	round M: the switch (GGML_CUDA_BASALT_ON=pleprompt, opt-in), its ON line and its use counter
+pleprompt	ggml/src/ggml-cuda/basalt-wgemm.cuh	(file)	\bGGML_CUDA_BASALT_SW_PLEPROMPT\b	1	required	the switch's id
+pleprompt	ggml/src/ggml-cuda/internal-ops.cu	(file)	"ggml_internal_ple_post"	1	required	the internal op on the card (basalt-ple.cu)
+pleprompt	ggml/src/ggml-cpu/ops.cpp	(file)	"ggml_internal_ple_post"	1	required	the CPU reference
+pleprompt	ggml/src/ggml-cpu/ops.cpp	(file)	\bggml_compute_forward_internal_ple_post\b	2	required	(definition and table entry)
+pleprompt	ggml/src/ggml-cuda/basalt-ple.cu	(file)	ggml_basalt_glue::ple_batch\(	1	required	Basalt's batch PLE kernels (glue/ple_batch.cu)
+pleprompt	ggml/src/ggml-cuda/basalt-ple.cu	(file)	ggml_cuda_basalt_sw_use\(GGML_CUDA_BASALT_SW_PLEPROMPT	1	required	the use counter (tokens)
+pleprompt	ggml/src/ggml-cuda/basalt-ple.cu	(file)	ggml_cuda_basalt_sw_on\(cc, GGML_CUDA_BASALT_SW_PLEPROMPT\)	1	required	opt-in: no node is taken without the switch
+pleprompt	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	ggml_basalt_target\(ggml-basalt-ple 	1	required	the target
+pleprompt	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	list\(APPEND _basalt_targets ggml-basalt-ple\)	1	required	linked into ggml-cuda
+pleprompt	src/models/qwen4exp.cpp	(file)	"ggml_internal_ple_post"	1	required	build_ple: a prompt ubatch's PLE block as the op where the layer's GPU device takes it
+pleprompt	tests/test-backend-ops.cpp	(file)	\bnew test_ple_post\(	3	required	the card against the CPU reference
+pleprompt	tests/CMakeLists.txt	(file)	test-ple-post\.cpp	1	required	the CPU op against build_ple's nodes in double
 draft-ctx-rows	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_get_rows	ggml_compute_forward_get_rows_i8\(	1	required	the CPU gather of I8 rows (a draft head's context rows read from the target's int8 head)
 draft-ctx-rows	ggml/src/ggml-cuda/getrows.cu	ggml_cuda_get_rows_switch_src0_type	\(const int8_t \*\) src0_d	1	required	the CUDA gather of I8 rows
 draft-ctx-rows	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_GET_ROWS	GGML_TYPE_I8	1	required	CUDA takes the I8 gather (else the scheduler moves the target's head to the CPU)

@@ -2341,6 +2341,53 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);
     ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
 
+    // fork (round M, pleprompt): a prompt ubatch of one sequence (17 tokens or more) runs the rest of the block as one
+    // internal op (ggml_internal_ple_post) on Basalt's batch PLE kernels where the layer's GPU device takes it
+    // (ggml-cuda: GGML_CUDA_BASALT_ON=pleprompt); it writes the new streams, then the state and the chunk's normalized
+    // rows for the conv-state store. The generic nodes below otherwise.
+    {
+        ggml_tensor * conv_states_all = inp->mctx->get_p_l(il);
+        const ggml_tensor * wc = model.layers[il].ple_conv1d;
+        const int64_t n_hist_p = (hparams.ple_conv_kernel - 1) * hparams.ple_ngram_size;
+        if (n_tokens >= 17 && ubatch.n_seqs == 1 && hc == 4 && hparams.ple_conv_kernel == 4 &&
+                hparams.ple_ngram_size == 3 && !cparams.rs_replay && (n_embd == 2048 || n_embd == 2560) &&
+                hidden->type == GGML_TYPE_F32 && conv_states_all->ne[0] == n_hist_p * hc_dim &&
+                ggml_nelements(wc) == 4 * hc_dim && sched != nullptr) {
+            ggml_backend_dev_t dev = model.dev_layer(il);
+            ggml_backend_t backend = nullptr;
+            for (int i = 0; dev != nullptr && i < ggml_backend_sched_get_n_backends(sched) && backend == nullptr; ++i) {
+                ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+                backend = ggml_backend_get_device(b) == dev ? b : nullptr;
+            }
+            if (backend != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                auto it = rs_rows.find(conv_states_all);
+                if (it == rs_rows.end()) {
+                    it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, conv_states_all->ne[0], 1)).first;
+                }
+                ggml_tensor * w16 = wc->type == GGML_TYPE_F16 ? const_cast<ggml_tensor *>(wc) :
+                    ggml_cast(ctx0, const_cast<ggml_tensor *>(wc), GGML_TYPE_F16);
+                ggml_tensor * args[8] = {
+                    ggml_is_contiguous(key)    ? key    : ggml_cont(ctx0, key),
+                    ggml_is_contiguous(hidden) ? hidden : ggml_cont(ctx0, hidden),
+                    ggml_is_contiguous(value)  ? value  : ggml_cont(ctx0, value),
+                    it->second,
+                    model.layers[il].ple_norm_key, model.layers[il].ple_norm_query, model.layers[il].ple_norm_conv,
+                    w16,
+                };
+                ggml_tensor * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, hc_dim, 2 * n_tokens + n_hist_p, 1, 1, args, 8,
+                        nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_ple_post"));
+                if (ggml_backend_supports_op(backend, out)) {
+                    cb(out, "ple_post", il);
+                    const size_t fs = sizeof(float);
+                    ggml_tensor * padded = ggml_view_3d(ctx0, out, n_hist_p + n_tokens, hc_dim, 1,
+                            (n_hist_p + n_tokens) * fs, (n_hist_p + n_tokens) * hc_dim * fs, n_tokens * hc_dim * fs);
+                    build_conv_state_store(inp, conv_states_all, padded, n_hist_p, 0);
+                    return ggml_view_3d(ctx0, out, n_embd, hc, n_tokens, n_embd * fs, hc_dim * fs, 0);
+                }
+            }
+        }
+    }
+
     // both norms group over one hc stream, with a [n_embd, hc] weight
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
         ggml_tensor * t = ggml_reshape_3d(ctx0, x, n_embd, hc, n_tokens);

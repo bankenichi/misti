@@ -3143,7 +3143,7 @@ stream tensors (hc = 4), which is why they appear on both paths.
 | MUL_MAT_ID nvfp4, 4.9 % | `a4x2prompt` (default on); `a4prompt` (opt-in) replaces it | ran or not: unknown (no `GGML_CUDA_BASALT_LOG`) |
 | GATED_DELTA_NET (op_stack 3.8 %) | `gdnprompt` (default on) | ran or not: unknown |
 | cols 4, 8 and 32 (MUL, SUB, REPEAT, MUL_MAT f32 2048x1), 8.3 % | none identified | not attributed, see below |
-| IM2COL, 1.2 % | none: the PLE block's dilated conv (`build_ple`, the layers `hparams.is_ple` names) | not ported, see below |
+| IM2COL, 1.2 % | `pleprompt` (opt-in, round M's last commits): the PLE block's dilated conv (`build_ple`, the layers `hparams.is_ple` names) and the rest of the block after its projections | ported, not run on the card, see below |
 
 The 4-, 8- and 32-column rows: the 4-column MUL and REPEAT nodes include the PLE block's grouped norms, gate and value
 broadcast (`[n_embd, hc, T]`) and the hyper-connection combine when its fused op is off; the 32- and 8-column MULs and
@@ -3159,6 +3159,24 @@ add); the fork runs the same block as about 25 generic nodes with IM2COL at 1.2 
 (its nodes share rows with others); the names option measures it. Not ported in this round: it needs its own op
 (the conv history is the fork's per-sequence conv state, written back by the graph), a CPU reference and a test, and
 it is the next piece if the named rows show it above 1 %.
+
+**The PLE block is ported (`pleprompt`, round M's last commits; built and checked on the CPU, not run on the card).**
+Basalt's three batch kernels (`gate_norm_kernel`, `rms_gated_kernel`, `conv_residual_batch_kernel`, lines 5-10 and
+60-160 of `native_ple_postops_body.inc`, copied unchanged into `glue/ple_batch_body.inc`) run the block after its two
+projections as one internal op, `ggml_internal_ple_post` (a `GGML_OP_CUSTOM` node with that id: no new op number, no
+change to `ggml.h`). `build_ple` builds it for a prompt ubatch of one sequence and 17 tokens or more (4 streams,
+conv kernel 4, n-gram 3, hidden size 2048 or 2560, F32 streams, no replay) when the layer's GPU device takes it;
+ggml-cuda takes it only with `GGML_CUDA_BASALT_ON=pleprompt`, so without the switch the graph keeps the generic nodes
+(IM2COL, the grouped norms, the 4-column MUL and REPEAT nodes). The op's output holds the new streams and then, per
+channel, the 9 state rows and the chunk's normalized rows; `build_conv_state_store` writes the state from that view
+as it did from the generic `conv_x` (rollback slots included), so the fork's per-sequence conv state is unchanged.
+Basalt's `history_batch_kernel` is replaced by one fork kernel that writes those rows. Scratch: the chunk's
+normalized rows and gates from the pool (4 x hidden x tokens floats and 4 x tokens); nothing grows with the context.
+Eps is Basalt's 1e-6 (the generic nodes use the model's RMS eps). ON line `ggml_cuda_basalt: pleprompt ON on device
+N: ...`; uses counted in tokens (`ggml_cuda_basalt: pleprompt: N uses (M tokens)`). CPU checks: `test-ple-post` (the
+CPU op against `build_ple`'s nodes in double, nmse about 1e-13 on 40, 5 and 21 tokens, both hidden sizes) and
+`test-backend-ops -o ggml_internal_ple_post` (3 cases, the card against the CPU when a card runs it). Not combined
+with: several sequences in one ubatch (the generic nodes run), BF16 streams (the generic nodes run).
 
 `qsaunion` and the mask path: `qsaunion` serves the mask path (`TOP_K_MASK` masks); with `LLAMA_QSA_IDS=1` no node
 takes it, so a job must not count on it there. Until this round it turned a q8_0 cache into a whole-cache FP16 copy

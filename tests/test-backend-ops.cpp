@@ -13798,6 +13798,43 @@ struct test_internal_saxpy : public test_case {
     }
 };
 
+// fork (round M, pleprompt): the internal op ggml_internal_ple_post, a prompt's PLE block after its projections
+// (the CPU reference against ggml-cuda's Basalt batch PLE kernels; CUDA takes it with GGML_CUDA_BASALT_ON=pleprompt).
+// n_tok below 9 reads the conv state in every tap of the first tokens.
+struct test_ple_post : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tok;
+
+    std::string vars() override { return VARS_TO_STR2(n_embd, n_tok); }
+
+    double max_nmse_err() override { return 1e-6; }
+
+    test_ple_post(int64_t n_embd = 2048, int64_t n_tok = 40) : n_embd(n_embd), n_tok(n_tok) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t D = 4*n_embd;
+        ggml_tensor * key = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_tok);
+        ggml_set_name(key, "key");
+        ggml_tensor * hid = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tok);
+        ggml_set_name(hid, "hidden");
+        ggml_tensor * val = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tok);
+        ggml_set_name(val, "value");
+        ggml_tensor * st  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 9*D, 1);
+        ggml_set_name(st, "state");
+        ggml_tensor * gk  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 4);
+        ggml_tensor * gq  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 4);
+        ggml_tensor * gc  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 4);
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4, D);
+        ggml_set_name(w, "conv_w");
+
+        ggml_tensor * args[] = { key, hid, val, st, gk, gq, gc, w };
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, D, 2*n_tok + 9, 1, 1, args, 8, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_ple_post"));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SOLVE_TRI
 struct test_solve_tri : public test_case {
     const ggml_type              type;
@@ -18345,6 +18382,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_internal_saxpy());
     test_cases.emplace_back(new test_internal_saxpy({ 1000, 3, 1, 1 }, -0.5f));
+    // fork (round M, pleprompt): the PLE block's op, both of Basalt's hidden sizes, a chunk shorter than the history
+    test_cases.emplace_back(new test_ple_post(2048, 40));
+    test_cases.emplace_back(new test_ple_post(2048, 5));
+    test_cases.emplace_back(new test_ple_post(2560, 21));
 
     test_cases.emplace_back(new test_sleep(0));
     test_cases.emplace_back(new test_sleep(10, GGML_TYPE_F16, { 128, 4, 2, 2 }));
