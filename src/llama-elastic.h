@@ -284,6 +284,29 @@ struct llama_elastic_kv {
     bool graph_guard(size_t need, std::string & err);
     uint64_t n_graph_checks = 0, n_graph_gave = 0, n_graph_short = 0;
     int64_t  graph_given    = 0;
+    // fork (round M, decode speed, LLAMA_ELASTIC_DECODE_SLICES, on unless =0): the guard on a decode call (up to 16
+    // tokens). Nothing but a read when the card is above the margin and nothing is owed; below it, one cut of the
+    // shortfall and `decode_slack` more (no 5 ms re-reads: the next call reads again); the room given back (after a
+    // prompt: regrow_due; after a yield, past the hysteresis: owed) in slices of at most `slice_bytes` a call, each
+    // read again at the next call, until the room above the margin is used or the cache is full
+    bool decode_guard(std::string & err);
+    bool    decode_slices = true;
+    int64_t slice_bytes   = 32ll << 20; // LLAMA_ELASTIC_REGROW_SLICE_MIB
+    int64_t decode_slack  = 32ll << 20; // LLAMA_ELASTIC_DECODE_SLACK_MIB
+    bool    regrow_due    = false;      // after a prompt: the cache takes its room back, a slice a decode call
+    bool    regrow_prompt = false;      // the slices are a prompt's regrow (else the guard's, owed)
+    bool    recheck       = false;      // the next decode call reads the card (after a cut or a slice)
+    int64_t regrow_live0  = -1;         // the cache's slots when the slices began
+    double  regrow_ms     = 0.0;
+    int     regrow_n      = 0;
+    uint64_t n_slices = 0, n_decode_yields = 0;
+    int64_t  slices_bytes = 0;
+    double   slice_max_ms = 0.0, decode_yield_max_ms = 0.0;
+    // what the backend let through inside graphs since the last read (guard, decode_guard): the margin covers it
+    void read_in_graph();
+    // the guard's regrow after a reading `r` above the margin: the whole room in map_room's passes (owed, past the
+    // hysteresis)
+    bool guard_regrow(int64_t r, std::string & err);
     void log_stats() const;
     // Basalt's start line (log_elastic_kv_ceiling): the cells the KV can reach before the cache meets its floor
     int64_t ceiling() const;

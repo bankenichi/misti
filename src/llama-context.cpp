@@ -853,6 +853,22 @@ llama_context::llama_context(
                 if (const char * e = getenv("LLAMA_ELASTIC_PROMPT_MARGIN_MIB"); e != nullptr && atoll(e) >= 0) {
                     mgr->prompt_extra = atoll(e) << 20;
                 }
+                // round M (decode speed): the guard on a decode call reads, cuts once or takes a slice back
+                // (llama_elastic_kv::decode_guard); =0: the round-M guard (whole regrow on the first decode call)
+                if (const char * e = getenv("LLAMA_ELASTIC_DECODE_SLICES"); e != nullptr) {
+                    mgr->decode_slices = atoi(e) != 0;
+                }
+                if (const char * e = getenv("LLAMA_ELASTIC_REGROW_SLICE_MIB"); e != nullptr && atoll(e) > 0) {
+                    mgr->slice_bytes = atoll(e) << 20;
+                }
+                if (const char * e = getenv("LLAMA_ELASTIC_DECODE_SLACK_MIB"); e != nullptr && atoll(e) >= 0) {
+                    mgr->decode_slack = atoll(e) << 20;
+                }
+                LLAMA_LOG_INFO("llama_context: decode-call guard (LLAMA_ELASTIC_DECODE_SLICES): %s\n", mgr->decode_slices ?
+                    format("ON (after a prompt the cache takes its room back in slices of at most %lld MiB, one a "
+                        "decode call; below the margin one cut with %lld MiB to spare, read again at the next call)",
+                        (long long) (mgr->slice_bytes >> 20), (long long) (mgr->decode_slack >> 20)).c_str() :
+                    "OFF (the whole regrow on the first decode call after a prompt)");
                 // LLAMA_ELASTIC_KV_STEP (cells) is for tests as well; the default is Basalt's
                 if (elastic_slots) {
                     mgr->step = LLAMA_ELASTIC_KV_GROW_SLOTS;
@@ -4390,7 +4406,15 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
         if (alloc_room.graph_on && alloc_room.test_start != nullptr && batch_inp.tokens.size() >= 8192) {
             alloc_room.test_start();
         }
-        if (back && elastic_guard_on && moe_cache && moe_cache->elastic()) {
+        if (back && elastic_guard_on && moe_cache && moe_cache->elastic() && elastic_kv->decode_slices) {
+            // round M (decode speed): the regrow in slices, one a decode call from this one on (decode_guard), not
+            // the whole of it here (312 ms on this call in the 512k job's fit_stack arm)
+            elastic_kv->regrow_due    = true;
+            elastic_kv->regrow_prompt = true;
+            elastic_kv->regrow_live0  = -1;
+            elastic_kv->regrow_n      = 0;
+            elastic_kv->regrow_ms     = 0.0;
+        } else if (back && elastic_guard_on && moe_cache && moe_cache->elastic()) {
             std::string err;
             const int64_t before = moe_cache->elastic_live();
             if (!elastic_kv->regrow(err)) {
@@ -4404,7 +4428,8 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
     }
     if (elastic_guard_on && elastic_kv) {
         std::string err;
-        if (!elastic_kv->guard(batch_inp.tokens.size() > 16, err)) {
+        const bool ok = batch_inp.tokens.size() > 16 ? elastic_kv->guard(true, err) : elastic_kv->decode_guard(err);
+        if (!ok) {
             LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
         }
     }
