@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>misti</title>
+<style>
+:root{
+  --bg:#141518; --panel:#1c1e22; --panel2:#23262b; --line:#30343a;
+  --text:#d9dadc; --dim:#8b9098; --faint:#5d626a;
+  --accent:#e0703a; --accent2:#f2a65a; --ok:#7fb59a; --warn:#e3b65b; --bad:#e05a4f;
+  --mono:ui-monospace,"Cascadia Mono",Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,"Segoe UI",sans-serif}
+header{display:flex;align-items:center;gap:18px;padding:10px 18px;border-bottom:1px solid var(--line);background:#17181b;position:sticky;top:0;z-index:2}
+.mark{display:flex;align-items:center;gap:8px;font-weight:650;letter-spacing:.08em;font-size:17px}
+.mark svg{height:26px;width:auto}
+.pill{padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;background:var(--panel2);color:var(--dim)}
+.pill.ready{background:#20352b;color:var(--ok)} .pill.busy{background:#3d2618;color:var(--accent2)}
+.pill.loading,.pill.stopping{background:#3a3220;color:var(--warn)} .pill.stopped{background:var(--panel2);color:var(--dim)}
+.hstat{color:var(--dim);font-size:13px} .hstat b{color:var(--text);font-weight:600}
+.spacer{flex:1}
+main{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:14px;padding:14px 18px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+h2{margin:0 0 10px;font-size:12px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--dim)}
+.col{display:flex;flex-direction:column;gap:14px;min-width:0}
+.bar{position:relative;height:18px;background:var(--panel2);border-radius:4px;overflow:hidden}
+.bar .fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#8a4a2c,var(--accent))}
+.bar .res{position:absolute;top:0;bottom:0;right:0;background:repeating-linear-gradient(135deg,#4a4e55 0 4px,#2a2d32 4px 8px);border-left:1px solid var(--faint)}
+.nums{display:flex;gap:18px;margin-top:6px;color:var(--dim);font-size:13px;flex-wrap:wrap}
+.nums b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+.slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}
+.slot{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:10px}
+.slot.over{border-color:var(--bad)}
+.slot .top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
+.slot .role{font-weight:600} .slot .phase{font-size:12px;color:var(--dim)}
+.slot .phase.generating{color:var(--accent2)} .slot .phase.reading{color:var(--warn)}
+.slot .bar{height:8px;margin:4px 0 6px}
+.slot.over .bar .fill{background:var(--bad)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:1px 10px;font-size:12.5px;color:var(--dim)}
+.kv b{color:var(--text);font-weight:500;text-align:right;font-variant-numeric:tabular-nums}
+.totals{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:10px}
+.tot .v{font-size:22px;font-weight:600;font-variant-numeric:tabular-nums}
+.tot .l{font-size:12px;color:var(--dim)}
+svg.spark{width:100%;height:60px;display:block}
+label{display:block;font-size:12px;color:var(--dim);margin:8px 0 3px}
+select,input{width:100%;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:5px;padding:6px 8px;font:inherit}
+.row{display:flex;gap:8px} .row>*{flex:1}
+.seg{display:flex;border:1px solid var(--line);border-radius:5px;overflow:hidden}
+.seg button{flex:1;background:var(--panel2);color:var(--dim);border:0;padding:6px 4px;font:inherit;cursor:pointer;border-right:1px solid var(--line)}
+.seg button:last-child{border-right:0}
+.seg button.on{background:#3d2618;color:var(--accent2);font-weight:600}
+.seg button:disabled{color:var(--faint);cursor:not-allowed;text-decoration:line-through}
+.budgets{font-size:12.5px;margin-top:8px;color:var(--dim)}
+.budgets div{display:flex;justify-content:space-between} .budgets b{color:var(--text);font-variant-numeric:tabular-nums}
+.why{color:var(--warn);font-size:12px;margin-top:4px;min-height:1em}
+.btns{display:flex;gap:8px;margin-top:12px}
+.btn{flex:1;padding:8px;border-radius:5px;border:1px solid var(--line);background:var(--panel2);color:var(--text);font:inherit;font-weight:600;cursor:pointer}
+.btn.go{background:var(--accent);border-color:var(--accent);color:#1a0f08}
+.btn:disabled{opacity:.4;cursor:not-allowed}
+details{margin-top:10px} summary{cursor:pointer;color:var(--dim);font-size:12.5px}
+pre{font:12px/1.4 var(--mono);white-space:pre-wrap;word-break:break-all;background:#111214;border:1px solid var(--line);border-radius:5px;padding:8px;margin:6px 0 0;max-height:260px;overflow:auto;color:#b9bcc1}
+.msg{font-size:12.5px;margin-top:8px;color:var(--dim);min-height:1em} .msg.err{color:var(--bad)}
+.notes pre{max-height:180px}
+.empty{color:var(--faint);font-size:13px}
+@media (max-width:900px){main{grid-template-columns:1fr}.totals{grid-template-columns:repeat(2,1fr)}}
+</style>
+</head>
+<body>
+<header>
+  <div class="mark" id="mark"><!--MISTI_MARK--></div>
+  <span class="pill stopped" id="state">stopped</span>
+  <span class="hstat">model <b id="alias">-</b></span>
+  <span class="hstat">port <b id="port">-</b></span>
+  <span class="hstat">preset <b id="preset">-</b></span>
+  <span class="hstat">uptime <b id="uptime">-</b></span>
+  <span class="spacer"></span>
+  <span class="hstat" id="conn"></span>
+</header>
+<main>
+  <div class="col">
+    <section>
+      <h2>GPU memory</h2>
+      <div class="bar" id="gpubar"><div class="fill" id="gpufill"></div><div class="res" id="gpures"></div></div>
+      <div class="nums">
+        <span>used <b id="gused">-</b></span><span>free <b id="gfree">-</b></span>
+        <span>reserved <b id="gres">-</b></span><span>card <b id="gtot">-</b></span><span id="gname"></span>
+      </div>
+    </section>
+    <section>
+      <h2>Slots</h2>
+      <div class="slots" id="slots"><div class="empty">No server running.</div></div>
+    </section>
+    <section>
+      <h2>Totals since start</h2>
+      <div class="totals">
+        <div class="tot"><div class="v" id="treq">0</div><div class="l">requests</div></div>
+        <div class="tot"><div class="v" id="tpt">0</div><div class="l">prompt tokens</div></div>
+        <div class="tot"><div class="v" id="tgt">0</div><div class="l">generated tokens</div></div>
+        <div class="tot"><div class="v" id="tavg">-</div><div class="l">avg decode tok/s</div></div>
+        <div class="tot"><div class="v" id="tacc">-</div><div class="l">draft acceptance</div></div>
+      </div>
+      <svg class="spark" id="spark" viewBox="0 0 120 60" preserveAspectRatio="none"></svg>
+      <div class="nums"><span>decode tok/s, all slots, last 2 minutes</span><span>now <b id="snow">-</b></span><span>peak <b id="speak">-</b></span></div>
+    </section>
+    <section class="notes">
+      <h2>Notes and log</h2>
+      <pre id="notes">-</pre>
+      <details id="logd"><summary>log tail</summary><pre id="log"></pre></details>
+    </section>
+  </div>
+  <div class="col">
+    <section>
+      <h2>Launch</h2>
+      <label>Preset</label>
+      <div class="seg" id="presetSeg"></div>
+      <div id="desc" class="budgets"></div>
+      <div id="multi">
+        <label>Slots</label><div class="seg" id="slotSeg"></div>
+        <label>Subagent context</label><div class="seg" id="subSeg"></div>
+      </div>
+      <div class="budgets" id="budgets"></div>
+      <div class="why" id="why"></div>
+      <div class="row">
+        <div><label>VRAM reserve (MiB)</label><input id="reserve" type="number" min="0" step="128"></div>
+        <div><label>Port</label><input id="lport" type="number" min="1" max="65535"></div>
+      </div>
+      <label>Drafter</label><select id="drafter"></select>
+      <details id="cmdd"><summary>show the full command</summary><pre id="cmd"></pre></details>
+      <div class="btns"><button class="btn go" id="start">Start</button><button class="btn" id="stop">Stop</button></div>
+      <div class="msg" id="msg"></div>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const fmt = n => (n == null || isNaN(n)) ? "-" : Number(n).toLocaleString("en-US");
+const fk = n => n >= 1024 && n % 1024 === 0 ? (n / 1024) + "k" : fmt(n);
+const mib = n => n == null ? "-" : (n / 1024).toFixed(1) + " GiB";
+let P = null, form = {preset: null, slots: null, sub: null}, lastState = null, failures = 0;
+
+if (!$("mark").querySelector("svg")) $("mark").textContent = "misti";
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+
+function seg(el, items, cur, onPick) {
+  el.innerHTML = "";
+  for (const it of items) {
+    const b = document.createElement("button");
+    b.textContent = it.label; b.disabled = !!it.disabled; b.title = it.title || "";
+    if (it.value === cur) b.className = "on";
+    b.onclick = () => onPick(it.value);
+    el.appendChild(b);
+  }
+}
+
+function options() {
+  return {slots: form.slots, subagent_ctx: form.sub, reserve_mib: +$("reserve").value,
+          port: +$("lport").value, drafter: $("drafter").value};
+}
+
+function renderForm() {
+  const ps = P.presets, p = ps[form.preset];
+  seg($("presetSeg"), Object.keys(ps).map(k => ({value: k, label: ps[k].label})), form.preset, v => { form.preset = v; renderForm(); });
+  $("desc").textContent = p.description || "";
+  const multi = p.kind === "multistream";
+  $("multi").style.display = multi ? "" : "none";
+  let lines = [], why = "", ok = true;
+  if (multi) {
+    const rows = p.budgets;
+    const allowed = (n, s) => (rows.find(r => r.slots === n && r.subagent_ctx === s) || {}).allowed;
+    if (form.slots == null) form.slots = p.slot_choices[0];
+    if (form.sub == null) form.sub = p.subagent_ctx_choices[0];
+    seg($("slotSeg"), p.slot_choices.map(n => ({value: n, label: String(n),
+      disabled: !p.subagent_ctx_choices.some(s => allowed(n, s))})), form.slots, v => { form.slots = v; renderForm(); });
+    seg($("subSeg"), p.subagent_ctx_choices.map(s => {
+      const r = rows.find(x => x.slots === form.slots && x.subagent_ctx === s);
+      return {value: s, label: fk(s), disabled: !r.allowed, title: r.why};
+    }), form.sub, v => { form.sub = v; renderForm(); });
+    const cur = rows.find(r => r.slots === form.slots && r.subagent_ctx === form.sub);
+    ok = cur && cur.allowed;
+    if (!ok) why = cur ? "Not allowed: " + cur.why + "." : "";
+    else {
+      lines.push(["slot 0 · orchestrator", cur.orchestrator_ctx]);
+      for (let i = 1; i < form.slots; i++) lines.push(["slot " + i + " · subagent " + i, form.sub]);
+    }
+    const dis = rows.filter(r => !r.allowed).map(r => r.slots + "×" + fk(r.subagent_ctx));
+    if (ok && dis.length) why = "Unavailable (orchestrator under " + fk(P.min_orchestrator_ctx) + "): " + dis.join(", ");
+  } else {
+    form.slots = 1; form.sub = null;
+    lines.push(["slot 0 · orchestrator", P.total_ctx]);
+  }
+  $("budgets").innerHTML = lines.map(([l, v]) => `<div><span>${l}</span><b>${fmt(v)}</b></div>`).join("") +
+    (lines.length ? `<div><span>pool</span><b>${fmt(P.total_ctx)}</b></div>` : "");
+  $("why").textContent = why;
+  $("start").dataset.ok = ok ? "1" : "";
+  updateButtons();
+  if ($("cmdd").open) showCmd();
+}
+
+async function showCmd() {
+  try {
+    const j = await api("/api/command", {preset: form.preset, options: options()});
+    const env = Object.entries(j.env).map(([k, v]) => k + "=" + v).join("\n");
+    $("cmd").textContent = env + "\n\n" + j.command;
+  } catch (e) { $("cmd").textContent = "(" + e.message + ")"; }
+}
+
+function updateButtons() {
+  const st = lastState ? lastState.state : "stopped";
+  const running = st !== "stopped";
+  $("start").disabled = running || !$("start").dataset.ok;
+  $("stop").disabled = !running || st === "stopping";
+}
+
+function dur(s) {
+  if (s == null) return "-";
+  s = Math.max(0, Math.floor(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = s % 60;
+  return (h ? h + "h " : "") + (h || m ? m + "m " : "") + x + "s";
+}
+
+function renderGpu(S) {
+  const g = S.gpu, res = S.reserve_mib || 0;
+  if (!g) { $("gused").textContent = "n/a"; $("gname").textContent = "nvidia-smi unavailable"; return; }
+  const tot = g.total_mib;
+  $("gpufill").style.width = (100 * g.used_mib / tot).toFixed(2) + "%";
+  $("gpures").style.width = (100 * res / tot).toFixed(2) + "%";
+  $("gused").textContent = mib(g.used_mib);
+  $("gfree").textContent = mib(Math.max(0, tot - g.used_mib - res));
+  $("gres").textContent = fmt(res) + " MiB";
+  $("gtot").textContent = mib(tot);
+  $("gname").textContent = (g.name || "") + (g.stale ? " (stale)" : "");
+  $("gpufill").style.background = g.used_mib > tot - res ? "var(--bad)" : "";
+}
+
+function renderSlots(S) {
+  if (!S.slots.length) {
+    $("slots").innerHTML = `<div class="empty">${S.state === "loading" ? "Loading the model…" : "No server running."}</div>`;
+    return;
+  }
+  $("slots").innerHTML = S.slots.map(s => {
+    const b = s.budget || s.n_ctx || 1, pct = Math.min(100, 100 * s.used / b);
+    const ph = s.phase === "reading prompt" ? "reading" : s.phase;
+    return `<div class="slot${s.over_budget ? " over" : ""}">
+      <div class="top"><span class="role">${s.role}</span><span class="phase ${ph}">${s.phase}</span></div>
+      <div class="bar"><div class="fill" style="width:${pct.toFixed(2)}%"></div></div>
+      <div class="kv">
+        <span>context</span><b>${fmt(s.used)} / ${fmt(b)}${s.over_budget ? " · over budget" : ""}</b>
+        <span>generated</span><b>${fmt(s.n_decoded)}</b>
+        <span>prompt tok/s</span><b>${s.prompt_tps == null ? "-" : fmt(Math.round(s.prompt_tps))}</b>
+        <span>decode tok/s</span><b>${s.decode_tps == null ? "-" : s.decode_tps.toFixed(1)}</b>
+        <span>cached prompt</span><b>${fmt(s.n_prompt_cached)}</b>
+      </div></div>`;
+  }).join("");
+}
+
+function renderSpark(v) {
+  const n = 120, pts = v.slice(-n), max = Math.max(1, ...pts);
+  const off = n - pts.length;
+  const xy = pts.map((y, i) => `${off + i},${(58 - 56 * y / max).toFixed(1)}`);
+  $("spark").innerHTML = pts.length < 2 ? "" :
+    `<polyline points="${off},60 ${xy.join(" ")} ${n - 1},60" fill="rgba(224,112,58,.15)" stroke="none"/>` +
+    `<polyline points="${xy.join(" ")}" fill="none" stroke="#e0703a" stroke-width="1.2" vector-effect="non-scaling-stroke"/>`;
+  $("snow").textContent = pts.length ? pts[pts.length - 1].toFixed(1) : "-";
+  $("speak").textContent = pts.length ? Math.max(...pts).toFixed(1) : "-";
+}
+
+function render(S) {
+  lastState = S;
+  $("state").textContent = S.state; $("state").className = "pill " + S.state;
+  $("alias").textContent = S.alias || "-";
+  $("port").textContent = S.port || "-";
+  $("preset").textContent = S.preset ? S.preset.label + (S.preset.options.slots > 1 ? " ×" + S.preset.options.slots : "") : "-";
+  $("uptime").textContent = S.started_at ? dur(S.now - S.started_at) : "-";
+  renderGpu(S); renderSlots(S); renderSpark(S.spark);
+  const t = S.totals;
+  $("treq").textContent = fmt(t.requests); $("tpt").textContent = fmt(t.prompt_tokens);
+  $("tgt").textContent = fmt(t.generated_tokens);
+  $("tavg").textContent = t.avg_decode_tps == null ? "-" : t.avg_decode_tps.toFixed(1);
+  $("tacc").textContent = t.draft_acceptance == null ? "-" : (100 * t.draft_acceptance).toFixed(0) + "%";
+  const notes = S.notes.map(n => new Date(n.t * 1000).toLocaleTimeString() + "  " + n.line);
+  if (S.message) notes.unshift("[misti] " + S.message + (S.exit_code != null && S.state === "stopped" ? " (exit " + S.exit_code + ")" : ""));
+  $("notes").textContent = notes.length ? notes.join("\n") : "-";
+  updateButtons();
+}
+
+async function tick() {
+  try {
+    render(await api("/api/state"));
+    failures = 0; $("conn").textContent = "";
+    if ($("logd").open) {
+      const L = await api("/api/log?tail=80");
+      $("log").textContent = L.lines.join("\n");
+    }
+  } catch (e) {
+    if (++failures > 2) $("conn").textContent = "launcher not reachable";
+  }
+}
+
+async function init() {
+  P = await api("/api/presets");
+  form.preset = Object.keys(P.presets)[0];
+  $("reserve").value = P.defaults.reserve_mib;
+  $("lport").value = P.defaults.port;
+  $("drafter").innerHTML = Object.entries(P.drafters).map(([k, v]) =>
+    `<option value="${k}"${k === P.defaults.drafter ? " selected" : ""}>${v}</option>`).join("");
+  for (const id of ["reserve", "lport", "drafter"]) $(id).addEventListener("change", () => { if ($("cmdd").open) showCmd(); });
+  $("cmdd").addEventListener("toggle", () => { if ($("cmdd").open) showCmd(); });
+  $("start").onclick = async () => {
+    $("msg").className = "msg"; $("msg").textContent = "starting…";
+    try { const j = await api("/api/start", {preset: form.preset, options: options()}); $("msg").textContent = "started, pid " + j.pid; }
+    catch (e) { $("msg").className = "msg err"; $("msg").textContent = e.message; }
+    tick();
+  };
+  $("stop").onclick = async () => {
+    $("msg").className = "msg"; $("msg").textContent = "stopping…"; $("stop").disabled = true;
+    try { const j = await api("/api/stop", {}); $("msg").textContent = j.message; }
+    catch (e) { $("msg").className = "msg err"; $("msg").textContent = e.message; }
+    tick();
+  };
+  renderForm();
+  tick();
+  setInterval(tick, 1000);
+}
+init().catch(e => { $("msg").className = "msg err"; $("msg").textContent = "could not load presets: " + e.message; });
+</script>
+</body>
+</html>
