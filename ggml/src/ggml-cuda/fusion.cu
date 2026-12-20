@@ -28,6 +28,7 @@
 #include "quantize.cuh"
 #include "set-rows.cuh"
 #include "turbo-wht.cuh"
+#include "basalt-wgemm.cuh" // fork (round M, shexpadd): the switch
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +38,66 @@
 #include <initializer_list>
 #include <map>
 #include <vector>
+
+// fork (round M, shexpadd; opt-in GGML_CUDA_BASALT_ON=shexpadd): the gated shared expert added to the routed experts' sum
+// in one pass, as Basalt's prompt moe_combine (qwen4exp prefill) adds the shared expert and its sigmoid gate inside the
+// combine: dst = moe + shexp * gate, the product and the sum each rounded as ggml-cuda's MUL and ADD round them (the
+// unfused nodes' result bit for bit), without writing and reading the gated rows
+static __global__ void k_shexp_add(const float * __restrict__ moe, const float * __restrict__ sh, const float * __restrict__ sg,
+                                   float * dst, const int64_t n, const int64_t total) {
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < total; i += (int64_t) gridDim.x*blockDim.x) {
+        dst[i] = __fadd_rn(moe[i], __fmul_rn(sh[i], sg[i / n]));
+    }
+}
+
+// at a MUL [n, T] x [1, T] whose only reader is the next node, an ADD of it and another [n, T] row set: one launch
+static bool ggml_cuda_try_shexp_add(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * mul = cgraph->nodes[i];
+    if (mul->op != GGML_OP_MUL || i + 1 >= cgraph->n_nodes ||
+            !ggml_cuda_basalt_sw_on(ggml_cuda_info().devices[ctx.device].cc, GGML_CUDA_BASALT_SW_SHEXPADD)) {
+        return false;
+    }
+    ggml_tensor * add = cgraph->nodes[i + 1];
+    const ggml_tensor * sh = mul->src[0];
+    const ggml_tensor * sg = mul->src[1];
+    if (add->op != GGML_OP_ADD || (add->src[0] != mul && add->src[1] != mul) || add->src[0] == add->src[1]) {
+        return false;
+    }
+    const ggml_tensor * moe = add->src[0] == mul ? add->src[1] : add->src[0];
+    for (const ggml_tensor * t : { (const ggml_tensor *) mul, sh, sg, moe, (const ggml_tensor *) add }) {
+        if (t == nullptr || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1 ||
+                t->data == nullptr) {
+            return false;
+        }
+    }
+    const int64_t n = sh->ne[0];
+    const int64_t T = sh->ne[1];
+    if (sg->ne[0] != 1 || sg->ne[1] != T || !ggml_are_same_shape(mul, sh) || !ggml_are_same_shape(add, sh) ||
+            !ggml_are_same_shape(moe, sh) || n < 1 || T < 2) {
+        return false;
+    }
+    if ((mul->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, i) != 1) {
+        return false;
+    }
+    // dst may be the very rows of moe or shexp (read and written at the same index), never part of anything else read
+    const char * d0 = (const char *) add->data;
+    const char * d1 = d0 + ggml_nbytes(add);
+    for (const ggml_tensor * t : { sh, sg, moe }) {
+        const char * b0 = (const char *) t->data;
+        const char * b1 = b0 + ggml_nbytes(t);
+        if (b0 < d1 && d0 < b1 && !(b0 == d0 && b1 == d1 && t != sg)) {
+            return false;
+        }
+    }
+    const int64_t total = n*T;
+    const int     threads = 256;
+    const int64_t blocks = std::min<int64_t>((total + threads - 1)/threads, 65535LL*16);
+    k_shexp_add<<<(unsigned) blocks, threads, 0, ctx.stream()>>>((const float *) moe->data, (const float *) sh->data,
+        (const float *) sg->data, (float *) add->data, n, total);
+    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_basalt_sw_use(GGML_CUDA_BASALT_SW_SHEXPADD, (uint64_t) T);
+    return true;
+}
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
@@ -3717,6 +3778,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], routed, &fusion);
             return 5;
         }
+    }
+
+    // fork (round M, shexpadd, opt-in): the gated shared expert's MUL and the ADD to the routed sum in one launch
+    if (node->op == GGML_OP_MUL && ggml_cuda_try_shexp_add(*cuda_ctx, cgraph, i)) {
+        return 1;
     }
 
     // The fork's exact MoE weighted reduce (#107) is tried first: it keeps the serial expert-add order, so outputs
