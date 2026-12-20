@@ -2937,6 +2937,38 @@ abort still comes when the graph guard is off, under a CUDA graph's capture, in 
 batch, a hosted graph or while an admission uploads (no check runs there), and when what the rest of the graph does not
 read is less than the growth (a graph cannot be run again from inside the backend).
 
+### Round M: the guard and the PLE input off the decode step (2026-12-20, built without the card)
+
+The 512k job's stack arm (fit_stack, `LLAMA_HOST_TIMING`) measured these host costs per decode call:
+
+- the guard and its regrow: 1.39 ms a call on average, and one call of 312 ms;
+- the PLE input of a verify ubatch: 0.86 to 0.95 ms;
+- the memory apply: 0.38 ms.
+
+Against Basalt's 9.9 ms step, these matter. Two changes come from this; neither has been run on the card yet.
+
+**The guard and regrow** (`LLAMA_ELASTIC_DECODE_SLICES`, on unless =0). The 312 ms call was the prompt's whole regrow on the first decode call: `map_room` makes up to 8 passes, waits 5 ms between passes, and refills after each. The other expensive calls were the guard's cuts of 2 to 20 MiB near the margin. Each took 9 to 19 ms, because `give_to_reserve` re-reads the card after 5 ms and the cut is the bare shortfall, so the next creep of a few MiB cuts again 8 calls later. A decode call now does one of three things:
+
+- a read, every 8 calls, when nothing is pending;
+- one cut, by the shortfall plus 32 MiB (`LLAMA_ELASTIC_DECODE_SLACK_MIB`);
+- one regrow slice, of at most 32 MiB (`LLAMA_ELASTIC_REGROW_SLICE_MIB`), and at most 3/4 of the room above the margin, as before.
+
+The re-read that a cut or a slice needs is the next decode call's, a step later, never a wait inside this call.
+
+The reserve is not traded for speed:
+
+- a cut gives more than before (the slack), and is checked one step later instead of 5 ms later;
+- a slice takes no more than a regrow's pass took;
+- a slice is skipped within 15 ms of a KV mapping, as the reading may not show it yet.
+
+Prompt batches keep the full guard.
+
+What the timing line should show: "guard and regrow" drops from 1.39 ms a call to well under 0.1 ms a call on average, and its max from 312 ms to the longest slice or cut, a few ms (the elastic stats line prints both). This is expected, not measured.
+
+**The PLE input.** The pack's PLE table is over 4 GiB, so `--lazy-mode auto` makes it lazy. It is read from the mapping on demand, and its rows are listed for prefetch. The deferred gather (`LLAMA_PLE_DEFER`, on by default) hands a decode ubatch's rows to a worker. A ubatch whose rows are not deferred reads its uncached rows in `set_input` (`llama_prefetch_rows`), which means page faults on the file. The default arm's 0.015 ms against the stack's 0.95 ms points there. A new timing line, `qwen4exp: PLE decode input (LLAMA_HOST_TIMING)`, splits the input into its parts and counts the deferred inputs and the rows read, so the next run on the card says which it is.
+
+The RAM copy, Basalt's `ple-io: ram`, is `--lazy-mode off` in the fork: the table is then resident like the other mapped weights, is not listed for prefetch, and a decode ubatch's rows are memory reads. That is the arm to add. The memory apply's 0.38 ms has no plain cause in the code read this round, so it is left as it is.
+
 ### Round M: the decode step (2026-12-19 and 20)
 
 Where round L's decode time went, read from its logs (the 512k job at build 7c8224f0f: the server's step timing; a

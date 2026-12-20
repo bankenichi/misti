@@ -339,6 +339,19 @@ group-64 Q2_0 and group-128 is detected by tensor span (`gguf_normalize_legacy_p
 - Round M's 512k job, same branch (hook rows under `prompt-lend`): a prompt chunk the cache could not lend: the chunks decoded before it stay, its own apply is undone (`llama_memory_recurrent::meta_restore`, then `seq_rm` of its positions) and only the batch's tokens after the first part run again, their rows after the first part's (`llama_graph_batch_idx_off` on the device).
 - Backends: CUDA. Tests: none on the CPU (the check runs in the CUDA backend's graph loop; the loan needs the CUDA expert cache). Doc: `docs/development/basalt-port.md` (Round M: the card read inside a graph).
 
+### decode-guard — the guard off the decode step (Basalt port round M, decode speed)
+
+On unless `LLAMA_ELASTIC_DECODE_SLICES=0`. A decode call (16 tokens or fewer) runs `llama_elastic_kv::decode_guard` instead of the full guard. The prompt's regrow is no longer done whole on the first decode call after a prompt: the cache takes its room back in slices of at most `LLAMA_ELASTIC_REGROW_SLICE_MIB` (32), one slice a decode call. Each slice is at most 3/4 of the room above the margin, as `map_room`'s passes are, and the next call reads the card again. Below the margin, a decode call makes one cut by the shortfall plus `LLAMA_ELASTIC_DECODE_SLACK_MIB` (32), without `give_to_reserve`'s 5 ms re-reads; the next call reads again. When the card is above the margin and nothing is owed, a call does only the read, every 8 calls. Prompt batches keep the full guard. Lines:
+
+- the switch: `decode-call guard (LLAMA_ELASTIC_DECODE_SLICES): ON`;
+- the end of a slice series: `regrow: after the prompt the expert cache takes A -> B slots back (in N slices ...)`;
+- a cut: `... on a decode call, N MiB more than the shortfall`;
+- the totals: `llama_elastic_kv: decode calls (LLAMA_ELASTIC_DECODE_SLICES): N slices taken back ..., M one-cut yields`.
+
+### ple-decode-timing — a decode PLE input's parts (round M, decode speed)
+
+With `LLAMA_HOST_TIMING`, every 256 decode or verify PLE inputs print a line: `qwen4exp: PLE decode input (LLAMA_HOST_TIMING): ...`. It counts how many inputs went to the deferred gather's worker and how many rows were read in `set_input`, and gives each part's time: predecessors, rows, unread list, hand-off, table read and row upload. It exists to tell whether the 0.95 ms a verify ubatch spent in this input in the 512k job's stack arm (0.015 ms in its default arm) is the lazy table's rows being paged in here.
+
 ### decode-step — a decode step's KV lengths on a coarser grid (Basalt port round M)
 - Hook table rows: 13 required (`llama-decode-step.cpp` in `src/CMakeLists.txt`; the include, `llama_decode_kv_grid(ubatches[i_cur].n_tokens)` and `llama_decode_kv_grid_pad(n_kv, 256, g, cap)` in `src/llama-kv-cache.cpp`; the include, the budget condition in `kpool_build_state` and `get_n_kpool`'s grid count in `src/llama-memory-hybrid-idx.cpp`, `get_kpool_top()` in its header; the include, `llama_decode_step_announce();`, `llama_decode_step_report(true);` and host timing's decode-step line in `src/llama-context.cpp`, its fields in `src/llama-context.h`).
 - Fork-owned files: `src/llama-decode-step.h` / `.cpp`.

@@ -1088,3 +1088,10 @@ graph-guard	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_card_take	\bggml_cuda_card
 alloc-room	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_card_take	bytes <= ggml_cuda_card_graph_debt\(\)	1	required	round M (the 512k job): an allocation inside a graph the card refused goes through up to GGML_CUDA_CARD_GRAPH_DEBT_MIB, given back after the graph
 alloc-room	src/llama-context.cpp	llama_context::vram_settle_final	elastic_kv->guard\(true, err\)	1	required	the guard's first reading right after the final settle
 alloc-room	src/llama-context.cpp	llama_context::decode	elastic_kv->guard\(true, err\)	1	required	a reading after every prompt batch, warm-up prompts included
+decode-guard	src/llama-elastic.cpp	llama_elastic_kv::decode_guard	mapped \+ std::min\(pass, slice_bytes\)	1	required	a decode call's regrow slice: at most LLAMA_ELASTIC_REGROW_SLICE_MIB, 3/4 of the room above the margin
+decode-guard	src/llama-elastic.cpp	llama_elastic_kv::decode_guard	-r \+ decode_slack \+ g - 1	1	required	below the margin on a decode call: one cut by the shortfall and LLAMA_ELASTIC_DECODE_SLACK_MIB, read again at the next call
+decode-guard	src/llama-elastic.cpp	llama_elastic_kv::decode_guard	return guard\(false, e\)	1	required	LLAMA_ELASTIC_DECODE_SLICES=0: the round-M guard on a decode call
+decode-guard	src/llama-context.cpp	llama_context::decode_once	elastic_kv->decode_guard\(err\)	1	required	a decode call (16 tokens or fewer) runs the decode-call guard, a prompt batch the full one
+decode-guard	src/llama-context.cpp	llama_context::decode_once	elastic_kv->regrow_due\s+= true	1	required	the first decode call after a prompt starts the regrow's slices instead of the whole regrow
+decode-guard	src/llama-context.cpp	(file)	getenv\(\"LLAMA_ELASTIC_DECODE_SLICES\"\)	1	required	the switch (on unless =0), with LLAMA_ELASTIC_REGROW_SLICE_MIB and LLAMA_ELASTIC_DECODE_SLACK_MIB
+ple-decode-timing	src/models/qwen4exp.cpp	llm_graph_input_qwen4exp_ple::set_input	PLE decode input \(LLAMA_HOST_TIMING\)	1	required	a decode/verify PLE input's parts (deferred or read here, the rows read, each part's time) with LLAMA_HOST_TIMING

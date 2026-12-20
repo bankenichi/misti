@@ -1942,13 +1942,48 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     };
 
+    // fork (round M, decode speed): with LLAMA_HOST_TIMING, a decode/verify input's parts (16 tokens or fewer) on stderr
+    // every 256 calls: whether its rows went to the deferred gather's worker (LLAMA_PLE_DEFER) or were read here, and
+    // the time of each part. The 512k job's stack arm spent 0.95 ms a verify ubatch in this input, its default arm
+    // 0.015 ms: a read here (llama_prefetch_rows of a lazy table's rows, --lazy-mode auto maps a table over 4 GiB and
+    // reads its rows on demand) is the suspect this line confirms or clears
+    struct pd_acc { int64_t n = 0, n_defer = 0, n_need = 0, us[6] = {0, 0, 0, 0, 0, 0}; };
+    static pd_acc pd;
+    const bool pd_this = pt_on && ubatch->n_tokens <= 16;
+    int64_t pd_t = pd_this ? ggml_time_us() : 0;
+    const auto pd_lap = [&](int k) {
+        if (pd_this) {
+            const int64_t t = ggml_time_us();
+            pd.us[k] += t - pd_t;
+            pd_t = t;
+        }
+    };
+    struct pd_end {
+        bool on;
+        ~pd_end() {
+            if (!on || ++pd.n % 256 != 0) {
+                return;
+            }
+            const double n = (double) pd.n;
+            fprintf(stderr, "qwen4exp: PLE decode input (LLAMA_HOST_TIMING): %lld inputs of up to 16 tokens, %lld to the "
+                "deferred gather, %.1f rows a input read here; ms each: predecessors %.3f, rows %.3f, unread list %.3f, "
+                "hand-off %.3f, table read %.3f, row upload %.3f\n", (long long) pd.n, (long long) pd.n_defer,
+                pd.n_need / n, pd.us[0] / n / 1e3, pd.us[1] / n / 1e3, pd.us[2] / n / 1e3, pd.us[3] / n / 1e3,
+                pd.us[4] / n / 1e3, pd.us[5] / n / 1e3);
+            fflush(stderr);
+        }
+    };
+    pd_end pd_e { pd_this };
+
     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
     mctx->get_prev_tokens(*ubatch, hparams.ple_ngram_size - 1, prev);
     pt_lap(pt.prev);
+    pd_lap(0);
 
     std::vector<int32_t> idx;
     qwen4exp_ple_rows(hparams, *ubatch, prev, idx);
     pt_lap(pt.rows);
+    pd_lap(1);
 
     struct pt_end {
         bool on; const int64_t & t; const int64_t n_tok;
@@ -1976,7 +2011,12 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         // background are not read again
         std::vector<int32_t> need = model.can_prefetch.count(model.per_layer_tok_embd)
             ? static_cast<const llama_model_qwen4exp &>(model).take_unread(idx) : std::vector<int32_t>();
+        pd_lap(2);
+        if (pd_this) {
+            pd.n_defer++;
+        }
         defer->submit(idx.data(), idx.size(), std::move(need));
+        pd_lap(3);
         return;
     }
 
@@ -1990,12 +2030,18 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             // rows a draft already read for in the background (llama_prefetch_tokens) are not waited on again: a read
             // still running is waited on by the gather's page fault instead
             const std::vector<int32_t> need = static_cast<const llama_model_qwen4exp &>(model).take_unread(idx);
+            pd_lap(2);
+            if (pd_this) {
+                pd.n_need += (int64_t) need.size();
+            }
             llama_prefetch_rows(ple, need.data(), need.size());
         }
     }
     pt_lap(pt.read);
+    pd_lap(4);
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+    pd_lap(5);
 }
 
 // prev of a ubatch whose tokens are not in the KV cells yet (a lookup there finds the cell before): the predecessors
