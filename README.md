@@ -1,10 +1,22 @@
-# Atomic llama.cpp
+# misti
 
 Personal Windows/CUDA fork of
 [`AtomicBot-ai/atomic-llama-cpp-turboquant`](https://github.com/AtomicBot-ai/atomic-llama-cpp-turboquant),
 itself derived from [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp).
 This repository is maintained for one private deployment and is not intended to
 submit changes upstream. See [`NOTICE.md`](NOTICE.md) for lineage and attribution.
+
+The repository was called `atomic-llama-cpp-turboquant` until December 2026; the
+old address redirects. The binaries keep their `llama-*` names.
+
+**Newest work, not merged into this branch yet:** the branch
+[`feat/basalt-port`](../../tree/feat/basalt-port) ports the mechanisms of the
+MIT-licensed Basalt engine into this fork's own llama/ggml path (`.basalt`
+packs loaded natively, its prompt and decode kernels, its expert cache, a VRAM
+reserve the process treats as not being part of the card) and adds a small
+launcher and live monitor under `tools/misti`. Its
+[`docs/development/basalt-port.md`](../../blob/feat/basalt-port/docs/development/basalt-port.md)
+has the design and every measured row.
 
 The current primary target combines Hikari07jp's Ternary Bonsai 27B derivative
 with Prism ML's matching
