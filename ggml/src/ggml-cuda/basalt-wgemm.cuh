@@ -35,6 +35,7 @@ enum ggml_cuda_basalt_sw {
     GGML_CUDA_BASALT_SW_QSADEC,   // round M: the cell-ids QSA attention of a decode or verify window on Basalt's verify kernel (basalt-qsa-dec.cu)
     GGML_CUDA_BASALT_SW_PLEPROMPT, // round M: a prompt's PLE block after its projections on Basalt's batch PLE kernels (basalt-ple.cu)
     GGML_CUDA_BASALT_SW_GDNREPLAY, // round M: gdnprompt's chain in the replay graph a drafter forces (basalt-gdn.cu)
+    GGML_CUDA_BASALT_SW_GDNREPLAYCUT, // round M: gdnreplay's generic conv and k norm on the stored tokens only (basalt-gdn.cu)
     GGML_CUDA_BASALT_SW_COUNT,
 };
 
