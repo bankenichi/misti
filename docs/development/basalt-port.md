@@ -3198,6 +3198,29 @@ Not yet answered: what the grid, the kept sampler, `qsadec`, the decode selectio
 step on the card, and whether the KLD at `-ub 16` of the grid, `qsadec`, the decode selection (Basalt's rule) and the
 store stays at the floor.
 
+**The fused GDN decode step (2026-12-20, the last hour).** The decode profile after the 150k read (one512_m12,
+`prof_dec`, 15.4 ms a graph, CUDA graphs off) puts the GDN layers' generic chain among the largest card rows left:
+`conv_input` CONT 0.26 ms, `z` 0.15 + 0.07 + 0.05 ms, `linear_attn_out` 0.12 + 0.07 + 0.04 ms, `norm`, `beta_sigmoid`
+and `a_softplus` about 0.1 ms each, SSM_CONV 0.05 ms (the three largest rows, `ffn_moe_gate` 0.96 ms, the hosted
+experts 0.93 ms and `hc_read` 0.80 ms, already run Basalt's `native_expert_grouped`, the host and `hcmix`). What is
+in: Basalt's GDN window and lazy commit, decode row V1 above (`LLAMA_GDN_BASALT=1`, opt-in since 2026-12-14 for its
+KLD), which replaces the conv, the norms, the gates and the recurrence with `dec_gdn_rec` (up to 16 rows, the
+pending tokens kept for the rollback, so the DFlash2 window of 8 qualifies: `n_rs_seq + 1 <= 16` with `rs_replay`).
+The launcher's stack never set it. Added now: its use counter, `ggml_cuda_basalt: gdnwindow: N uses (M tokens) on
+dec_gdn_rec` at powers of two and `... uses in all ...` at exit (the ON line stays the context's `gdn_basalt =
+true`). Not measured on the stack. What is missing: Basalt's persistent `mid_chain` kernel, which takes the qkv
+and z projections, the recurrence and the output projection of a window of up to 8 rows (`kMidChainMaxT`) into one
+launch between the layer's two hc reads: `src/models/qwen4exp/kernels/mid_chain.cu` (754 lines; the A3B instance
+`mid_chain_a3b.cu`), its interface `include/basalt/models/qwen4exp/kernels/mid_chain.hpp` (`MidChainArgs`,
+`mid_chain_supported`, `mid_chain_out_exact`, `mid_chain_init` for its scratch), its caller
+`src/models/qwen4exp/decode/verify/record_layer.cpp` (line 265) and its parity test
+`tests/models/qwen4exp/kernels/mid_chain_parity.cpp`. A port needs: the first hc read's rows in q8_1 (Basalt's
+`hc_fused_read` writes them; the fork's `hcmix` writes the mixed rows in F32, so a q8_1 quantize or a second output),
+the qkv, z and out weights in Basalt's native blocks (the pack's I8 tensors, as `dense_tc` reads them), every CTA
+resident (one per SM, hand-off counters in global memory, launched with the stream drained of programmatic
+dependents) and, in the fork, one op over the window's projections and `ggml_gdn_window`'s inputs. The port doc's V1
+row estimates it at about 0.6 ms a step (an estimate from the trace, not a measurement).
+
 ### Round M: the prompt read's kernels (2026-12-20, built without the card)
 
 Basalt reads 150k tokens in 9.15 s (about 1.0 s a 16,384-token batch at any depth); the fork's best arm (the cell-ids
