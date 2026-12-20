@@ -19,7 +19,7 @@
     "-bs", "-c", "524288", "--kv-elastic", "--moe-cache-mib", "12000",
     "--vram-reserve-mib", "<RESERVE>",
     "--control-vector-scaled", "<CVEC>:1.0", "--control-vector-layer-range", "1", "39",
-    "--cvec-mode", "project", "--moe-stream", "--spec-draft-n-ubatch", "512", "--prompt-warmup",
+    "--cvec-mode", "project", "--moe-stream", "--spec-draft-n-ubatch", "512", "--prompt-warmup", "--lazy-mode", "off",
     "--host", "127.0.0.1", "--port", "<PORT>", "--alias", "Qwen4-35B-A3B", "--metrics"
   ],
   "env": {
@@ -32,7 +32,7 @@
     "LLAMA_QSA_SELECT": "1",
     "LLAMA_DECODE_KV_GRID": "4096",
     "LLAMA_SERVER_KEEP_SAMPLER": "1",
-    "GGML_CUDA_BASALT_ON": "q8prompt,hcprompt,qsarows,pleprompt,qsadec"
+    "GGML_CUDA_BASALT_ON": "q8prompt,hcprompt,qsarows,pleprompt,gdnreplay,qsadec"
   },
   "drafters": {
     "dflash2": {

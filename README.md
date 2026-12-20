@@ -27,6 +27,14 @@ reserved for other programs. That work lives on the branch `feat/basalt-port`;
 [`docs/development/basalt-port.md`](docs/development/basalt-port.md) has the
 design, every measured row and what is not yet at Basalt's speed.
 
+**Launcher and live monitor:** [`tools/misti`](tools/misti/README.md) is a small
+local web page that starts `llama-server` from presets (one 512k slot, or four
+to six slots that share the context with the first slot as orchestrator) and
+shows the running server: GPU memory against the reserve, each slot's state and
+speed, totals. It needs only Python's standard library.
+
+<img src="tools/misti/assets/misti-lockup.svg" alt="misti" height="48">
+
 **Earlier targets, still regression targets:** Hikari07jp's Ternary Bonsai 27B
 derivative with Prism ML's matching
 [`DSpark and mmproj artifacts`](https://huggingface.co/prism-ml/Ternary-Bonsai-27B-gguf)
