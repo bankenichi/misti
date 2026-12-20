@@ -2969,6 +2969,8 @@ What the timing line should show: "guard and regrow" drops from 1.39 ms a call t
 
 The RAM copy, Basalt's `ple-io: ram`, is `--lazy-mode off` in the fork: the table is then resident like the other mapped weights, is not listed for prefetch, and a decode ubatch's rows are memory reads. That is the arm to add. The memory apply's 0.38 ms has no plain cause in the code read this round, so it is left as it is.
 
+**The card read while the server is idle** (`LLAMA_ELASTIC_IDLE_GUARD`, on unless =0). Until now the guard read the card only at batches. Another program that took memory between two requests was met by the next request's first allocations, on a card already short. The server's queue loop wakes every second while it waits. On each wake it now calls `llama_elastic_idle`, which runs the guard a prompt batch runs and finishes a regrow left pending. Lines: `llama_elastic: idle guard: ON (a reading every second ...)` and `llama_elastic: idle guard: N readings, M gave back, K took back`. It is not yet run on the card.
+
 ### Round M: the decode step (2026-12-19 and 20)
 
 Where round L's decode time went, read from its logs (the 512k job at build 7c8224f0f: the server's step timing; a

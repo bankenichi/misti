@@ -300,6 +300,8 @@ struct llama_elastic_kv {
     double  regrow_ms     = 0.0;
     int     regrow_n      = 0;
     uint64_t n_slices = 0, n_decode_yields = 0;
+    // fork (round M): the idle guard's readings (llama_elastic_idle), and those that gave or took slots
+    uint64_t n_idle = 0, n_idle_yields = 0, n_idle_regrows = 0;
     int64_t  slices_bytes = 0;
     double   slice_max_ms = 0.0, decode_yield_max_ms = 0.0;
     // what the backend let through inside graphs since the last read (guard, decode_guard): the margin covers it

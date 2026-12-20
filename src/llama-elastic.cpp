@@ -892,4 +892,8 @@ void llama_elastic_kv::log_stats() const {
             "the longest %.1f ms), %llu one-cut yields (the longest %.1f ms)\n", (unsigned long long) n_slices,
             slices_bytes/1048576.0, slice_max_ms, (unsigned long long) n_decode_yields, decode_yield_max_ms);
     }
+    if (n_idle > 0) {
+        LLAMA_ELASTIC_LOG("llama_elastic: idle guard: %llu readings, %llu gave back, %llu took back\n",
+            (unsigned long long) n_idle, (unsigned long long) n_idle_yields, (unsigned long long) n_idle_regrows);
+    }
 }

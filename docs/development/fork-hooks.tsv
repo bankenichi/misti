@@ -1095,3 +1095,8 @@ decode-guard	src/llama-context.cpp	llama_context::decode_once	elastic_kv->decode
 decode-guard	src/llama-context.cpp	llama_context::decode_once	elastic_kv->regrow_due\s+= true	1	required	the first decode call after a prompt starts the regrow's slices instead of the whole regrow
 decode-guard	src/llama-context.cpp	(file)	getenv\(\"LLAMA_ELASTIC_DECODE_SLICES\"\)	1	required	the switch (on unless =0), with LLAMA_ELASTIC_REGROW_SLICE_MIB and LLAMA_ELASTIC_DECODE_SLACK_MIB
 ple-decode-timing	src/models/qwen4exp.cpp	llm_graph_input_qwen4exp_ple::set_input	PLE decode input \(LLAMA_HOST_TIMING\)	1	required	a decode/verify PLE input's parts (deferred or read here, the rows read, each part's time) with LLAMA_HOST_TIMING
+idle-guard	include/llama.h	(file)	LLAMA_API void llama_elastic_idle\(	1	required	the card read while a server waits for work
+idle-guard	src/llama-context.cpp	llama_context::elastic_idle	m\.guard\(true, err\)	1	required	an idle reading runs the guard a prompt batch runs
+idle-guard	src/llama-context.cpp	llama_context::elastic_idle	m\.regrow_due \|\| back	1	required	a prompt's regrow left in slices (or never started) is finished while idle
+idle-guard	tools/server/server-queue.cpp	(file)	callback_idle\(\);	1	required	the queue's loop calls the idle callback after a second without a task, outside its lock
+idle-guard	tools/server/server-context.cpp	(file)	llama_elastic_idle\(ctx_tgt\)	1	required	the server registers the idle reading (LLAMA_ELASTIC_IDLE_GUARD=0: off)

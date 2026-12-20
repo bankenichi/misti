@@ -366,6 +366,12 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 if (res) {
                     break; // new task arrived or terminate
                 }
+                // fork (round M): a second without a task: the card read while idle, outside the lock (a task posted
+                // meanwhile is found at the loop's next check)
+                if (callback_idle) {
+                    lock.unlock();
+                    callback_idle();
+                }
                 // otherwise, loop again to check sleeping condition
             }
         }

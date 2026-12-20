@@ -48,6 +48,7 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
+    std::function<void(void)>                 callback_idle; // fork (round M), see on_idle
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -139,6 +140,12 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    // fork (round M): called on the loop's thread, without mutex_tasks held, each time the loop has waited a second for
+    // a task and none came (not while sleeping): the card read while idle (llama_elastic_idle)
+    void on_idle(std::function<void(void)> callback) {
+        callback_idle = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

@@ -352,6 +352,10 @@ On unless `LLAMA_ELASTIC_DECODE_SLICES=0`. A decode call (16 tokens or fewer) ru
 
 With `LLAMA_HOST_TIMING`, every 256 decode or verify PLE inputs print a line: `qwen4exp: PLE decode input (LLAMA_HOST_TIMING): ...`. It counts how many inputs went to the deferred gather's worker and how many rows were read in `set_input`, and gives each part's time: predecessors, rows, unread list, hand-off, table read and row upload. It exists to tell whether the 0.95 ms a verify ubatch spent in this input in the 512k job's stack arm (0.015 ms in its default arm) is the lazy table's rows being paged in here.
 
+### idle-guard — the card read while the server is idle (round M)
+
+On unless `LLAMA_ELASTIC_IDLE_GUARD=0`. The server's queue loop already wakes every second while it waits for a task. It now calls `llama_elastic_idle` on the target context at each wake, on the decoding thread and outside the queue's lock; nothing runs while the server sleeps. The call runs the guard a prompt batch runs: below the margin the cache gives slots back, and after such a yield, once past the hysteresis, it takes them again. It also finishes a prompt's regrow that is still in slices, or that never started because the request ended at its prompt. Lines: `llama_elastic: idle guard: ON`, and at exit `llama_elastic: idle guard: N readings, M gave back, K took back`.
+
 ### decode-step — a decode step's KV lengths on a coarser grid (Basalt port round M)
 - Hook table rows: 13 required (`llama-decode-step.cpp` in `src/CMakeLists.txt`; the include, `llama_decode_kv_grid(ubatches[i_cur].n_tokens)` and `llama_decode_kv_grid_pad(n_kv, 256, g, cap)` in `src/llama-kv-cache.cpp`; the include, the budget condition in `kpool_build_state` and `get_n_kpool`'s grid count in `src/llama-memory-hybrid-idx.cpp`, `get_kpool_top()` in its header; the include, `llama_decode_step_announce();`, `llama_decode_step_report(true);` and host timing's decode-step line in `src/llama-context.cpp`, its fields in `src/llama-context.h`).
 - Fork-owned files: `src/llama-decode-step.h` / `.cpp`.
