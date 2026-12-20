@@ -203,6 +203,9 @@ struct llama_elastic_kv {
     int  busy      = 0;
     bool owed      = false;
     uint64_t n_room_calls = 0, n_room_yields = 0;
+    // give_all's runs and what its last run gave (bytes)
+    uint64_t n_give_all_runs = 0;
+    int64_t  give_all_last   = 0;
     int64_t  room_given   = 0;
 
     // the run-time guard's state (guard): how many decode calls since its last read, and whether it last found the card
@@ -267,6 +270,20 @@ struct llama_elastic_kv {
     // backend's room hook), the cache gives granules until the free memory less `bytes` is at the reserve, down to its
     // floor. One stderr line per allocation that took slots
     bool make_room(size_t bytes, std::string & err);
+    // fork (round M, the 512k job): an allocation the card refused (a scheduler's reserve of compute buffers): the
+    // cache gives every granule above its floor, so that the caller can try once more before it fails; the guard maps
+    // them back once the room is past its hysteresis (owed). One stderr line when it gave
+    bool give_all(const char * why, std::string & err);
+    // fork (round M, the card read inside a graph, LLAMA_ELASTIC_GRAPH_GUARD=1): the CUDA backend's check between two
+    // nodes of a running graph: reads the card, and when it is under the margin the cache gives back what no node still
+    // to run in the graph reads (llama_moe_cache::elastic_shrink_in_graph), in the guard's order (its first slots, by
+    // the shortfall, down to its floor). Nothing else moves inside a graph: the KV's tail (its attention reads the
+    // cells), the lent prompt buffers and the ring (the graph's own buffers), the CUDA pool (its blocks hold the
+    // graph's tensors). Counted for the summary line
+    // `need`: 0 for the periodic check; the bytes of an allocation the card refused inside the graph (a pool growth)
+    bool graph_guard(size_t need, std::string & err);
+    uint64_t n_graph_checks = 0, n_graph_gave = 0, n_graph_short = 0;
+    int64_t  graph_given    = 0;
     void log_stats() const;
     // Basalt's start line (log_elastic_kv_ceiling): the cells the KV can reach before the cache meets its floor
     int64_t ceiling() const;

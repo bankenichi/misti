@@ -251,6 +251,10 @@ public:
 };
 
 // original batch index of each ubatch token, used as set_rows destination rows
+// fork (round M, the 512k job): the batch rows the rest of a batch writes start here (the tokens decoded before a refused
+// prompt chunk; llama_context::decode sets it while the rest runs, 0 otherwise)
+extern thread_local int64_t llama_graph_batch_idx_off;
+
 class llm_graph_input_batch_idxs : public llm_graph_input_i {
 public:
     llm_graph_input_batch_idxs() = default;

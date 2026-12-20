@@ -140,6 +140,23 @@ public:
 
     std::vector<mem_cell> cells;
 
+    // fork (round M, a prompt chunk the cache could not lend): the cells' metadata before a chunk's apply(), put back
+    // when the chunk's graph found no memory. apply() moves only this metadata (positions, tails, the rollback index);
+    // the states themselves are written by the graph, which did not run, so the restore leaves the sequence exactly as
+    // the chunks before left it, and seq_rm of the chunk's positions no longer meets a partial state
+    struct meta_snapshot {
+        uint32_t head = 0, used = 0, n = 0;
+        int32_t  rs_z = -1;
+        std::vector<mem_cell> cells;
+        std::vector<uint32_t> rs_idx;
+    };
+    void meta_save(meta_snapshot & out) const {
+        out.head = head; out.used = used; out.n = n; out.rs_z = rs_z; out.cells = cells; out.rs_idx = rs_idx;
+    }
+    void meta_restore(const meta_snapshot & in) {
+        head = in.head; used = in.used; n = in.n; rs_z = in.rs_z; cells = in.cells; rs_idx = in.rs_idx;
+    }
+
     // per layer
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;

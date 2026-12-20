@@ -385,6 +385,89 @@ static uint64_t ggml_backend_cuda_alloc_room_calls() {
     return g_alloc_room_calls.load();
 }
 
+// fork (Basalt port round M, the card read inside a graph; set by llama with LLAMA_ELASTIC_GRAPH_GUARD=1): another
+// process can take hundreds of MiB while a prompt graph runs for seconds, and llama's guard reads the card only between
+// graphs. Between two nodes of a graph evaluated node by node, at most every GGML_CUDA_CARD_CHECK_MS ms of wall time
+// (100 by default, 0: off) from the graph's start, the hook runs on the thread that set it: llama reads the card and
+// gives back what no node still to run reads. A captured CUDA graph has no node boundaries (it is replayed whole), and a
+// stream being captured cannot be waited on: such graphs and a concurrent region's nodes are not checked
+// `need`: 0 for the periodic check; the bytes of a growth the card refused inside the graph (ggml_cuda_card_take)
+typedef void (*ggml_backend_cuda_card_check_t)(void * user, int device, size_t need);
+static ggml_backend_cuda_card_check_t g_card_check         = nullptr;
+static void *                         g_card_check_user    = nullptr;
+static std::thread::id                g_card_check_thread;
+static long long                      g_card_check_ns      = 0;  // the period
+static long long                      g_card_check_last    = 0;  // steady clock ns of the last check or graph start
+static std::atomic<uint64_t>          g_card_checks{0};
+static thread_local bool              g_card_check_inside  = false;
+static thread_local bool              g_card_check_ok      = false; // between nodes of a graph run node by node, no
+                                                                     // concurrent region: the hook may run
+
+static int ggml_cuda_card_check_ms() {
+    static const int ms = [] {
+        const char * e = getenv("GGML_CUDA_CARD_CHECK_MS");
+        return e != nullptr ? std::max(0, atoi(e)) : 100;
+    }();
+    return ms;
+}
+
+// `periodic`: the checks between nodes (LLAMA_ELASTIC_GRAPH_GUARD=1); without it the hook runs only for an allocation
+// the card refused inside a graph (on by default, the 512k job). Returns the period in ms, 0 when the periodic checks are
+// off (not asked, GGML_CUDA_CARD_CHECK_MS=0, or the hook unset)
+static int ggml_backend_cuda_set_card_check(ggml_backend_cuda_card_check_t fn, void * user, int periodic) {
+    const int ms = periodic ? ggml_cuda_card_check_ms() : 0;
+    g_card_check_ns     = ms > 0 ? (long long) ms * 1000000ll : (1ll << 62);
+    g_card_check_user   = user;
+    g_card_check_thread = std::this_thread::get_id();
+    g_card_check        = fn;
+    return fn != nullptr ? ms : 0;
+}
+
+static uint64_t ggml_backend_cuda_card_checks() {
+    return g_card_checks.load();
+}
+
+static long long ggml_cuda_card_check_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// a graph evaluated node by node starts: the first check comes a period later (a graph shorter than it has none)
+static inline void ggml_cuda_card_check_start() {
+    if (g_card_check != nullptr) {
+        g_card_check_last = ggml_cuda_card_check_now_ns();
+    }
+}
+
+// between two nodes: the check, when a period passed
+static inline void ggml_cuda_card_check_between(int device) {
+    if (g_card_check == nullptr || g_card_check_inside) {
+        return;
+    }
+    const long long now = ggml_cuda_card_check_now_ns();
+    if (now - g_card_check_last < g_card_check_ns || std::this_thread::get_id() != g_card_check_thread) {
+        return;
+    }
+    g_card_check_inside = true;
+    g_card_checks++;
+    g_card_check(g_card_check_user, device, 0);
+    g_card_check_inside = false;
+    g_card_check_last = ggml_cuda_card_check_now_ns(); // the period counts from the check's end
+}
+
+// round M: a device allocation the card refused inside a graph run node by node (a pool growth): the hook with the
+// bytes needed, once; true if it ran (the caller asks the card again)
+static bool ggml_cuda_card_check_need(int device, size_t bytes) {
+    if (g_card_check == nullptr || g_card_check_inside || !g_card_check_ok ||
+        std::this_thread::get_id() != g_card_check_thread) {
+        return false;
+    }
+    g_card_check_inside = true;
+    g_card_checks++;
+    g_card_check(g_card_check_user, device, bytes);
+    g_card_check_inside = false;
+    return true;
+}
+
 // fork (Basalt port round M): the card the backend works on (ggml-cuda-card.h). The reserve is taken off the device
 // here, below everything: the memory reported (ggml_cuda_card_memory, the device's and the backend's get_memory) is the
 // driver's own reading of the card (NVML where the runtime's is a per-process budget, see ggml_cuda_nvml_memory) less
@@ -419,6 +502,49 @@ static void ggml_backend_cuda_set_card_reserve(int device, size_t bytes) {
     g_card_reserve.store((long long) bytes);
 }
 
+// fork (Basalt port round M, the card read inside a graph): GGML_CUDA_CARD_TEST_STEAL=MIB@MS, a test's switch: from MS
+// milliseconds after llama's first prompt batch of 8,192 tokens or more started (ggml_backend_cuda_card_test_start), the
+// card's reader reports MIB less free memory, as if another process had taken it, so that a job can order the burst a
+// browser cannot be ordered to make. One line when it starts
+static std::atomic<long long> g_card_steal_t0{0}; // steady clock ns; 0: not started
+
+static size_t ggml_cuda_card_test_steal() {
+    struct steal_cfg { long long mib = 0, ms = 0; };
+    static const steal_cfg c = [] {
+        steal_cfg r;
+        const char * e = getenv("GGML_CUDA_CARD_TEST_STEAL");
+        long long mib = 0, ms = 0;
+        if (e != nullptr && sscanf(e, "%lld@%lld", &mib, &ms) >= 1) {
+            r.mib = std::max(0ll, mib);
+            r.ms  = std::max(0ll, ms);
+        }
+        return r;
+    }();
+    const long long cfg[2] = { c.mib, c.ms };
+    const long long t0 = g_card_steal_t0.load(std::memory_order_relaxed);
+    if (cfg[0] == 0 || t0 == 0) {
+        return 0;
+    }
+    const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now - t0 < cfg[1]*1000000ll) {
+        return 0;
+    }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        fprintf(stderr, "ggml_cuda_card: TEST_STEAL: reporting %lld MiB less free from now\n", cfg[0]);
+        fflush(stderr);
+    }
+    return (size_t) cfg[0] << 20;
+}
+
+static void ggml_backend_cuda_card_test_start() {
+    long long zero = 0;
+    const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    g_card_steal_t0.compare_exchange_strong(zero, now);
+}
+
 // the driver's reading of the device, the reserve not yet taken off; the current device is `device`
 static bool ggml_cuda_device_memory_raw(int device, size_t * free, size_t * total) {
     size_t f = 0, t = 0;
@@ -434,6 +560,8 @@ static bool ggml_cuda_device_memory_raw(int device, size_t * free, size_t * tota
 #else
     GGML_UNUSED(device);
 #endif
+    const size_t steal = ggml_cuda_card_test_steal(); // GGML_CUDA_CARD_TEST_STEAL, 0 without it
+    f = f > steal ? f - steal : 0;
     *free  = f;
     *total = t;
     return true;
@@ -509,6 +637,16 @@ bool ggml_cuda_card_fits(size_t bytes, const char * what) {
     return true;
 }
 
+static std::atomic<uint64_t> g_card_debts{0};
+
+static size_t ggml_cuda_card_graph_debt() {
+    static const size_t b = [] {
+        const char * e = getenv("GGML_CUDA_CARD_GRAPH_DEBT_MIB");
+        return (size_t) (e != nullptr ? std::max(0, atoi(e)) : 256) << 20;
+    }();
+    return b;
+}
+
 bool ggml_cuda_card_take(size_t bytes, const char * what) {
     if (bytes == 0) {
         return true;
@@ -519,7 +657,31 @@ bool ggml_cuda_card_take(size_t bytes, const char * what) {
     } else {
         (void) cudaGetLastError();
     }
-    return ggml_cuda_card_fits(bytes, what);
+    if (ggml_cuda_card_fits(bytes, what)) {
+        return true;
+    }
+    // round M (the 512k job): inside a graph run node by node the check hook gives what the rest of the graph does not
+    // read, for these bytes and the margin, and the card is asked once more (on by default with an elastic manager)
+    if (g_cuda_graph_depth > 0 && ggml_cuda_card_check_need(device, bytes) && ggml_cuda_card_fits(bytes, what)) {
+        return true;
+    }
+    // round M (the 512k job): an allocation inside a graph must not end the process for memory the cache can give, but
+    // under a CUDA graph's capture or where the rest of the graph reads the cache nothing can move until the graph ends.
+    // Up to GGML_CUDA_CARD_GRAPH_DEBT_MIB (256) it goes through, counted as granted inside a graph: the manager's next
+    // reading, after the graph, gives the cache's slots for it and raises the margin by it. The only place where the
+    // order is allocate first, yield after; larger ones stay the card's out of memory
+    if (g_cuda_graph_depth > 0 && bytes <= ggml_cuda_card_graph_debt()) {
+        g_card_in_graph += bytes;
+        const uint64_t n = ++g_card_debts;
+        if ((n & (n - 1)) == 0) { // the 1st, 2nd, 4th, ... time
+            fprintf(stderr, "ggml-cuda: CUDA%d: %s of %.1f MiB inside a graph goes through without the card's room (%llu "
+                    "so far): the expert cache gives it back after the graph\n", device, what, bytes / 1048576.0,
+                    (unsigned long long) n);
+            fflush(stderr);
+        }
+        return true;
+    }
+    return false;
 }
 
 // bytes the card let through inside graphs since the last call: what a caller keeps free before a graph must cover them
@@ -4246,8 +4408,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             if (vram_nodes) {
                 g_cuda_vram_node_free = 0;
             }
+            // round M (the card read inside a graph): not under a CUDA graph, whose nodes are captured, not run
+            const bool card_checks = !use_cuda_graph && g_card_check != nullptr;
+            if (card_checks) {
+                ggml_cuda_card_check_start();
+            }
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                g_card_check_ok = card_checks && !is_concurrent_event_active;
+                if (g_card_check_ok && i > 0) {
+                    ggml_cuda_card_check_between(cuda_ctx->device); // the nodes before are queued, none still to run is
+                }
                 if (vram_nodes) { // what the node before this one did to the free memory
                     ggml_cuda_vram_trace_node(cuda_ctx->device, i > 0 ? cgraph->nodes[i - 1] : nullptr, i - 1);
                 }
@@ -4611,7 +4782,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // fork (round M): inside a graph the room hook is a no-op (ggml_cuda_alloc_room)
     struct graph_depth_scope {
         graph_depth_scope()  { g_cuda_graph_depth++; }
-        ~graph_depth_scope() { g_cuda_graph_depth--; }
+        ~graph_depth_scope() { g_cuda_graph_depth--; g_card_check_ok = false; }
     } graph_depth;
 
     ggml_cuda_set_device(cuda_ctx->device);
@@ -6336,6 +6507,16 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_alloc_room_calls") == 0) {
         return (void *)ggml_backend_cuda_alloc_room_calls;
+    }
+    // fork (round M, the card read inside a graph): the check hook, its counter, and the test's steal clock
+    if (strcmp(name, "ggml_backend_cuda_set_card_check") == 0) {
+        return (void *)ggml_backend_cuda_set_card_check;
+    }
+    if (strcmp(name, "ggml_backend_cuda_card_checks") == 0) {
+        return (void *)ggml_backend_cuda_card_checks;
+    }
+    if (strcmp(name, "ggml_backend_cuda_card_test_start") == 0) {
+        return (void *)ggml_backend_cuda_card_test_start;
     }
     if (strcmp(name, "ggml_backend_cuda_pool_reserve") == 0) {
         return (void *)ggml_backend_cuda_pool_reserve;

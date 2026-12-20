@@ -312,6 +312,8 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+thread_local int64_t llama_graph_batch_idx_off = 0;
+
 void llm_graph_input_batch_idxs::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -320,7 +322,7 @@ void llm_graph_input_batch_idxs::set_input(const llama_ubatch * ubatch) {
 
     int64_t * data = (int64_t *) idxs->data;
     for (int64_t i = 0; i < n_tokens; ++i) {
-        data[i] = ubatch->data->batch_idxs[i];
+        data[i] = ubatch->data->batch_idxs[i] + llama_graph_batch_idx_off;
     }
 }
 

@@ -1244,6 +1244,12 @@ llama_context::~llama_context() {
         alloc_room.report();
         alloc_room.on = false;
     }
+    if (alloc_room.gmgr != nullptr && alloc_room.set_check != nullptr) {
+        alloc_room.set_check(nullptr, nullptr, 0);
+        alloc_room.graph_report();
+        alloc_room.graph_on = false;
+        alloc_room.gmgr     = nullptr;
+    }
     if (elastic_kv) {
         elastic_kv->log_stats();
     }
@@ -4304,7 +4310,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const void * const seen0 = nextn_buf_seen;
     const bool         ev0[2] = { nextn_ev_set[0], nextn_ev_set[1] };
 
-    pp_again = 0;
+    pp_again   = 0;
+    pp_off_tok = 0;
+    pp_off_out = 0;
+    pp_off_ids.clear();
+    // round M (the 512k job): the part of the batch that runs again: the tokens after those decoded before the refused
+    // chunk (they stay in the memory, and a recurrent state cannot be taken back to the batch's start)
+    std::unique_ptr<llama_batch_ext> rest;
     int ret = decode_once(batch_inp);
     while (ret == LLAMA_DECODE_PP_AGAIN) {
         pp_again++;
@@ -4315,14 +4327,41 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         nextn_buf_seen  = seen0;
         nextn_ev_set[0] = ev0[0];
         nextn_ev_set[1] = ev0[1];
-        n_queued_tokens -= std::min<int64_t>(n_queued_tokens, (int64_t) batch_inp.tokens.size());
-        std::fprintf(stderr, "llama_context: prompt on lent buffers: the batch of %zu tokens runs again (%s)\n",
+        const llama_batch_ext & cur = rest ? *rest : batch_inp;
+        const uint32_t done = std::min<uint32_t>(pp_resume_tok, (uint32_t) cur.tokens.size());
+        n_queued_tokens -= std::min<int64_t>(n_queued_tokens, (int64_t) (cur.tokens.size() - done));
+        if (done > 0) {
+            auto next = std::make_unique<llama_batch_ext>(cur);
+            next->tokens.erase(next->tokens.begin(), next->tokens.begin() + done);
+            for (int32_t id : pp_resume_ids) {
+                pp_off_ids.push_back(id + (int32_t) pp_off_tok);
+            }
+            pp_off_tok += done;
+            pp_off_out += pp_resume_out;
+            rest = std::move(next);
+        }
+        std::fprintf(stderr, "llama_context: prompt on lent buffers: the batch of %zu tokens runs again (%s): from its "
+            "token %u, the %u tokens decoded before the refused chunk stay in the memory\n",
             batch_inp.tokens.size(), pp_again == 1 ? "in the chunks the cache lends now" :
-                                                     "in ubatches on the context's own buffers");
+                                                     "in ubatches on the context's own buffers",
+            pp_off_tok, pp_off_tok);
         std::fflush(stderr);
-        ret = decode_once(batch_inp);
+        llama_graph_batch_idx_off = pp_off_tok; // the device rows of the rest (next-token rows, layer inputs)
+        ret = decode_once(rest ? *rest : batch_inp);
+        llama_graph_batch_idx_off = 0;
     }
-    pp_again = 0;
+    // round M (the 512k job): a reading after every prompt batch (a warm-up prompt's too): what its graphs let through
+    // inside them, or what another program took meanwhile, is given back now
+    if (elastic_guard_on && elastic_kv && batch_inp.tokens.size() > 16) {
+        std::string err;
+        if (!elastic_kv->guard(true, err)) {
+            LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+        }
+    }
+    pp_again   = 0;
+    pp_off_tok = 0;
+    pp_off_out = 0;
+    pp_off_ids.clear();
     return ret;
 }
 
@@ -4346,6 +4385,11 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
         const int64_t extra = batch_inp.tokens.size() > 16 ? elastic_kv->prompt_extra : 0;
         const bool    back  = extra == 0 && elastic_kv->extra > 0;
         elastic_kv->extra = extra;
+        // round M (the card read inside a graph): GGML_CUDA_CARD_TEST_STEAL's clock starts with the first prompt batch
+        // of 8,192 tokens or more (a long read's, not a warm-up's or a short turn's)
+        if (alloc_room.graph_on && alloc_room.test_start != nullptr && batch_inp.tokens.size() >= 8192) {
+            alloc_room.test_start();
+        }
         if (back && elastic_guard_on && moe_cache && moe_cache->elastic()) {
             std::string err;
             const int64_t before = moe_cache->elastic_live();
@@ -4521,7 +4565,12 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
     sync_pending = true;
 
     output_swaps.clear();
-    embd_batch_idxs.clear();
+    // round M: the rest of a batch keeps the first part's indices (its rows stay where the first run put them)
+    if (pp_off_tok > 0 && embd_batch_idxs.size() >= pp_off_tok) {
+        embd_batch_idxs.resize(pp_off_tok);
+    } else {
+        embd_batch_idxs.clear();
+    }
 
     sched_reserve();
 
@@ -4625,9 +4674,9 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
         break;
     }
 
-    // reserve output buffer
-    if (output_reserve(n_outputs_all) < n_outputs_all) {
-        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
+    // reserve output buffer (round M: with the rows of a batch's first part, when only its rest runs again)
+    if (output_reserve(pp_off_out + n_outputs_all) < pp_off_out + n_outputs_all) {
+        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, pp_off_out + n_outputs_all);
         return -2;
     };
 
@@ -4663,8 +4712,20 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
         llama_sampler_backend_begin(entry.second);
     }
 
-    int64_t n_outputs_prev = 0;
-    int64_t n_tokens_prev  = 0;
+    // round M: the rest of a batch writes its rows after the first part's
+    int64_t n_outputs_prev = pp_off_out;
+    int64_t n_tokens_prev  = pp_off_tok;
+    // round M: a prompt chunk on lent buffers: the recurrent cells' metadata before its apply (put back if it finds no
+    // loan), and the memory's recurrent part
+    llama_memory_recurrent * pp_recr = nullptr;
+    if (pp_batch) {
+        if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+            pp_recr = hyb->get_mem_recr();
+        } else {
+            pp_recr = dynamic_cast<llama_memory_recurrent *>(memory.get());
+        }
+    }
+    llama_memory_recurrent::meta_snapshot pp_snap;
 
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
@@ -4833,6 +4894,9 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
                 "is given no loan\n", (long long) pp_test_at, ubatch.n_tokens);
             fflush(stderr);
         }
+        if (pp_ub && pp_recr != nullptr) {
+            pp_recr->meta_save(pp_snap);
+        }
         const auto * res = pp_test ? nullptr :
             process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
         if (pp_ub && res != nullptr) {
@@ -4900,9 +4964,30 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
                 pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
             }
 
-            // round M: a chunk the cache could not lend: the whole batch leaves the memory and decode() runs it again
-            const bool again = pp_refused && status == GGML_STATUS_ALLOC_FAILED && !pp_pos0.empty();
-            for (int s = 0; again && s < LLAMA_MAX_SEQ; ++s) {
+            // round M (the 512k job): a chunk the cache could not lend: the chunks decoded before it stay (a recurrent
+            // state cannot go back to the batch's start), the chunk's own apply is undone (the recurrent cells'
+            // metadata put back, then its positions removed: attention cells and indexer keys), and decode() runs the
+            // batch's tokens after the first part again. The first part is a prefix of the batch when the batch is
+            // one sequence in position order (a prompt); otherwise the whole batch leaves the memory, as before,
+            // which a recurrent memory refuses: then the batch fails
+            bool again = pp_refused && status == GGML_STATUS_ALLOC_FAILED && !pp_pos0.empty();
+            uint32_t resume = 0;
+            if (again && !lm_used && n_tokens_prev > (int64_t) pp_off_tok) {
+                const auto & toks = batch_inp.tokens;
+                const uint32_t k = (uint32_t) (n_tokens_prev - pp_off_tok);
+                bool prefix = k < toks.size() && toks[0].seq_ids.size() == 1;
+                const llama_seq_id s0 = prefix ? *toks[0].seq_ids.begin() : 0;
+                for (size_t i = 0; prefix && i < toks.size(); ++i) {
+                    prefix = toks[i].seq_ids.size() == 1 && *toks[i].seq_ids.begin() == s0 &&
+                             (i == 0 || toks[i].pos[0] > toks[i - 1].pos[0]);
+                }
+                prefix = prefix && toks[k].pos[0] == pos_min[s0];
+                resume = prefix ? k : 0;
+            }
+            if (pp_ub && pp_recr != nullptr && !pp_test) {
+                pp_recr->meta_restore(pp_snap); // pp_test ran no apply: nothing to put back
+            }
+            for (int s = 0; again && resume == 0 && s < LLAMA_MAX_SEQ; ++s) {
                 pos_min[s] = std::min(pos_min[s], pp_pos0[s]);
             }
 
@@ -4913,10 +4998,22 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
 
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
-                memory->seq_rm(s, pos_min[s], -1);
+                if (!memory->seq_rm(s, pos_min[s], -1) && again) {
+                    LLAMA_LOG_ERROR("%s: the memory refused to remove them: the batch cannot run again\n", __func__);
+                    again = false;
+                }
             }
 
             if (again) {
+                pp_resume_tok = resume;
+                pp_resume_out = resume > 0 ? (uint32_t) (n_outputs_prev - pp_off_out) : 0;
+                pp_resume_ids.clear();
+                if (resume > 0) {
+                    const auto & out_ids = balloc->get_out_ids();
+                    for (uint32_t j = 0; j < pp_resume_out && j < out_ids.size(); ++j) {
+                        pp_resume_ids.push_back((int32_t) out_ids[j]);
+                    }
+                }
                 return LLAMA_DECODE_PP_AGAIN;
             }
 
@@ -4971,7 +5068,7 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
             float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
             if (n_outputs) {
-                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                GGML_ASSERT( n_outputs_prev + n_outputs <= pp_off_out + n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
             }
@@ -4993,7 +5090,7 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
                         float * embd_out = embd.data + n_outputs_prev*n_embd_out;
 
                         if (n_outputs) {
-                            GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                            GGML_ASSERT( n_outputs_prev + n_outputs <= pp_off_out + n_outputs_all);
                             GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
                             ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
                         }
@@ -5068,7 +5165,9 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
             GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
             GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
             const auto & batch_idxs = ubatch.data->batch_idxs;
-            embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+            for (const auto idx : batch_idxs) {
+                embd_batch_idxs.push_back(idx + pp_off_tok); // round M: the rest of a batch is indexed in the batch
+            }
         }
 
         if (has_samplers) {
@@ -5147,9 +5246,22 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
         }
     }
 
-    // set to total number of outputs in the batch, for use in llama_get_logits_ith
-    n_outputs = n_outputs_all;
+    // set to total number of outputs in the batch, for use in llama_get_logits_ith (round M: the first part's
+    // outputs too, when only the rest of a batch ran again)
+    n_outputs = pp_off_out + n_outputs_all;
 
+    // round M: the rest of a batch run again: the first part's outputs keep their rows, the rest's follow them, by
+    // token of the whole batch (one sequence in position order, so in order)
+    if (pp_off_tok > 0) {
+        auto & out_ids = balloc->get_out_ids();
+        GGML_ASSERT(out_ids.size() == (size_t) n_outputs_all && pp_off_ids.size() == (size_t) pp_off_out);
+        for (uint32_t j = 0; j < pp_off_out; ++j) {
+            output_ids[pp_off_ids[j]] = (int32_t) j;
+        }
+        for (uint32_t i = 0; i < n_outputs_all; ++i) {
+            output_ids[out_ids[i] + pp_off_tok] = (int32_t) (pp_off_out + i);
+        }
+    } else
     // set output mappings
     if (n_outputs > 0) {
         bool sorted_output = true;
@@ -5734,8 +5846,21 @@ ggml_cgraph * llama_context::graph_reserve(
         }
     } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
         GGML_ASSERT(!sizes);
-        LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
-        return nullptr;
+        // fork (round M, the 512k job): a reserve the card refused asks the expert cache for all it can give (down to
+        // its floor), once, and runs again: only a request that does not fit with the cache yielded whole fails, never
+        // one that met the cache a moment after it took its room back (the guard maps the slots back later)
+        bool again = false;
+        if (elastic_kv) {
+            std::string err;
+            if (!elastic_kv->give_all("compute buffers the card refused", err)) {
+                LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+            }
+            again = elastic_kv->n_give_all_runs > 0 && elastic_kv->give_all_last > 0;
+        }
+        if (!again || !ggml_backend_sched_reserve(sched.get(), gf)) {
+            LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
+            return nullptr;
+        }
     }
 
     return gf;
@@ -7521,6 +7646,31 @@ static void llama_alloc_room_cb(void * user, int device, size_t bytes) {
     }
 }
 
+// fork (Basalt port round M, the card read inside a graph, LLAMA_ELASTIC_GRAPH_GUARD=1): the CUDA backend calls the
+// elastic manager between two nodes of a prompt graph, at most every GGML_CUDA_CARD_CHECK_MS ms (100 by default), on the
+// thread that set the hook; the manager reads the card and gives back what the rest of the graph does not read
+static void llama_card_check_cb(void * user, int device, size_t need) {
+    auto * st = (llama_alloc_room *) user;
+    if (st == nullptr || st->gmgr == nullptr || (st->device >= 0 && device != st->device)) {
+        return;
+    }
+    std::string err;
+    if (!st->gmgr->graph_guard(need, err)) {
+        LLAMA_LOG_WARN("graph guard: %s\n", err.c_str());
+    }
+}
+
+void llama_alloc_room::graph_report() const {
+    if (gmgr == nullptr) {
+        return;
+    }
+    std::fprintf(stderr, "llama_elastic: graph guard: %llu checks, %llu gave back, %.0f MiB (%llu found nothing the rest "
+        "of a graph does not read; %llu calls from the backend)\n", (unsigned long long) gmgr->n_graph_checks,
+        (unsigned long long) gmgr->n_graph_gave, gmgr->graph_given/1048576.0, (unsigned long long) gmgr->n_graph_short,
+        (unsigned long long) (checks != nullptr ? checks() : 0));
+    std::fflush(stderr);
+}
+
 void llama_alloc_room::report() const {
     std::fprintf(stderr, "alloc room (LLAMA_ELASTIC_ALLOC_ROOM): %llu device allocations checked by the CUDA backend, the "
         "pool grown %llu times before a prompt graph (%.0f MiB), %.1f KiB of pool a prompt token\n",
@@ -7530,8 +7680,10 @@ void llama_alloc_room::report() const {
 }
 
 void llama_context::alloc_room_init() {
+    // on by default since round M's 512k job (2026-12-20): without it a prompt's compute buffers, reserved after the
+    // guard gave the cache its room back, found the card short and the request failed; LLAMA_ELASTIC_ALLOC_ROOM=0 is off
     const char * env = getenv("LLAMA_ELASTIC_ALLOC_ROOM");
-    const bool want = env != nullptr && atoi(env) != 0;
+    const bool want = env == nullptr || atoi(env) != 0;
     if (!elastic_kv || elastic_kv->dev == nullptr) {
         return;
     }
@@ -7558,6 +7710,33 @@ void llama_context::alloc_room_init() {
         std::sscanf(ggml_backend_dev_name(elastic_kv->dev), "CUDA%d", &alloc_room.device);
         elastic_kv->hold_on = true;
         alloc_room.set_room(llama_alloc_room_cb, &alloc_room);
+    }
+    // round M (the card read inside a graph): opt-in until measured on the card
+    {
+        const char * genv = getenv("LLAMA_ELASTIC_GRAPH_GUARD");
+        const bool gwant = genv != nullptr && atoi(genv) != 0;
+        alloc_room.set_check  = (decltype(alloc_room.set_check))  ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_set_card_check");
+        alloc_room.checks     = (decltype(alloc_room.checks))     ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_card_checks");
+        alloc_room.test_start = (decltype(alloc_room.test_start)) ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_card_test_start");
+        // the hook is set with every elastic manager (round M, the 512k job): an allocation the card refuses inside a
+        // graph asks it first; the checks between nodes only with the switch
+        if (alloc_room.set_check != nullptr) {
+            if (alloc_room.device < 0) {
+                std::sscanf(ggml_backend_dev_name(elastic_kv->dev), "CUDA%d", &alloc_room.device);
+            }
+            alloc_room.gmgr     = elastic_kv.get();
+            alloc_room.graph_ms = alloc_room.set_check(llama_card_check_cb, &alloc_room, gwant ? 1 : 0);
+            alloc_room.graph_on = alloc_room.graph_ms > 0;
+        }
+        if (alloc_room.graph_on) {
+            std::fprintf(stderr, "llama_elastic: graph guard: ON (every %d ms)\n", alloc_room.graph_ms);
+        } else {
+            std::fprintf(stderr, "llama_elastic: graph guard: %s\n", !gwant ? "OFF" :
+                alloc_room.set_check == nullptr ? "OFF (the backend has no check hook)" : "OFF (GGML_CUDA_CARD_CHECK_MS=0)");
+        }
     }
     std::fprintf(stderr, "llama_context: the fit's order (LLAMA_ELASTIC_ALLOC_ROOM): %s\n", alloc_room.on
         ? "ON (the expert cache takes its room at the final settle, after the load's last allocation; after it, yield "
@@ -7632,6 +7811,14 @@ bool llama_context::vram_settle_final(llama_context * other) {
     if (elastic_kv) {
         const char * e = getenv("LLAMA_ELASTIC_GUARD");
         elastic_guard_on = e == nullptr || atoi(e) != 0;
+        // round M (the 512k job): the first reading right after the settle, not at the first real prompt: what other
+        // programs took while the model loaded is given back before the warm-up's graphs allocate
+        if (elastic_guard_on) {
+            std::string err;
+            if (!elastic_kv->guard(true, err)) {
+                LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+            }
+        }
     }
     const char * guard = !elastic_kv ? "" : elastic_guard_on
         ? "; the guard is ON (before every prompt batch, after every prompt ubatch and every 8 decode calls: below the "

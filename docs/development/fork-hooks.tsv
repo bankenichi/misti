@@ -1065,3 +1065,26 @@ seldec	ggml/src/ggml-cuda/basalt-qsa-select.cu	(file)	bk::qsa_block_topk\(scores
 seldec	ggml/src/ggml-cuda/basalt-qsa-select.cu	(file)	\bbasalt_qsa_sel_dec_count\(	2	required	the use counter (qsaseldec)
 seldec	tests/test-qsa-select.cpp	(file)	a decode token past the top-k	1	required	the CPU reference at decode and verify windows against the brute force
 seldec	tests/test-backend-ops.cpp	(file)	new test_qsa_select\(9001, 0, 1\)	1	required	the card against the CPU at decode sizes
+alloc-room	src/llama-context.cpp	llama_context::alloc_room_init	env == nullptr \|\| atoi\(env\) != 0	1	required	round M (the 512k job): the fit's order is on by default; LLAMA_ELASTIC_ALLOC_ROOM=0 turns it off
+alloc-room	src/llama-context.cpp	llama_context::graph_reserve	\bgive_all\("compute buffers the card refused"	1	required	a reserve the card refused: the cache gives all it can above its floor and the reserve runs once more
+alloc-room	src/llama-elastic.cpp	(file)	^bool llama_elastic_kv::give_all\(	1	required	the cache's granules above its floor, owed back to the guard
+prompt-lend	src/llama-memory-recurrent.h	(file)	void meta_restore\(const meta_snapshot	1	required	round M (the 512k job): the recurrent cells' metadata before a refused chunk's apply, put back
+prompt-lend	src/llama-context.cpp	llama_context::decode_once	pp_recr->meta_restore\(pp_snap\)	1	required	the refused chunk's apply undone; the chunks decoded before it stay in the memory
+prompt-lend	src/llama-context.cpp	llama_context::decode	next->tokens\.erase\(	1	required	only the batch's tokens after those decoded run again
+prompt-lend	src/llama-context.cpp	llama_context::decode_once	int64_t n_tokens_prev  = pp_off_tok;	1	required	the rest's host rows (outputs, next-token rows, layer inputs) after the first part's
+prompt-lend	src/llama-graph.cpp	llm_graph_input_batch_idxs::set_input	\+ llama_graph_batch_idx_off	1	required	the rest's device rows after the first part's
+graph-guard	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_graph_evaluate_and_capture	\bggml_cuda_card_check_between\(cuda_ctx->device\)	1	required	round M: the card read inside a graph: the check hook between two nodes of a graph evaluated node by node (not under a CUDA graph, not in a concurrent region)
+graph-guard	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	getenv\("GGML_CUDA_CARD_CHECK_MS"\)	1	required	the period, 100 ms by default, 0: off
+graph-guard	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_device_memory_raw	\bggml_cuda_card_test_steal\(\)	1	required	GGML_CUDA_CARD_TEST_STEAL=MIB@MS: the card's reader reports MIB less free from MS ms after the first long prompt batch
+graph-guard	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_reg_get_proc_address	\"ggml_backend_cuda_set_card_check\"	1	required	the procs: the hook, its counter, the steal clock
+graph-guard	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_reg_get_proc_address	\"ggml_backend_cuda_card_test_start\"	1	required	
+graph-guard	src/llama-context.cpp	llama_context::alloc_room_init	getenv\("LLAMA_ELASTIC_GRAPH_GUARD"\)	1	required	the switch (opt-in) and its ON line
+graph-guard	src/llama-context.cpp	llama_context::~llama_context	alloc_room\.graph_report\(\)	1	required	the hook unset at exit, its counter line
+graph-guard	src/llama-context.cpp	llama_context::decode_once	alloc_room\.test_start\(\)	1	required	the steal's clock starts with the first prompt batch of 8,192 tokens or more
+graph-guard	src/llama-elastic.cpp	(file)	^bool llama_elastic_kv::graph_guard\(	1	required	the manager reads the card and gives back what the rest of the graph does not read
+graph-guard	src/llama-moe-cache.cpp	(file)	\bint64_t elastic_graph_safe_cut\(\) const	1	required	the first slots nothing still to come in the running graph reads
+graph-guard	src/llama-moe-cache.cpp	(file)	stream_min_slot\[il\] = lo;	1	required	a streamed layer's lowest cached slot, fixed when its graph starts
+graph-guard	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_card_take	\bggml_cuda_card_check_need\(device, bytes\)	1	required	an in-graph growth the card refused: the hook with the bytes it needs, then the card once more, before the abort
+alloc-room	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_card_take	bytes <= ggml_cuda_card_graph_debt\(\)	1	required	round M (the 512k job): an allocation inside a graph the card refused goes through up to GGML_CUDA_CARD_GRAPH_DEBT_MIB, given back after the graph
+alloc-room	src/llama-context.cpp	llama_context::vram_settle_final	elastic_kv->guard\(true, err\)	1	required	the guard's first reading right after the final settle
+alloc-room	src/llama-context.cpp	llama_context::decode	elastic_kv->guard\(true, err\)	1	required	a reading after every prompt batch, warm-up prompts included

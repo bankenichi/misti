@@ -190,6 +190,10 @@ public:
     // experts are served from host memory), after the cache's own work in flight on them lands; the caller drained the
     // context first. False with err when the driver refused
     bool    elastic_shrink(int64_t keep_bytes, std::string & err);
+    // round M (the card read inside a graph): elastic_shrink between two nodes of a running graph, cut only below the
+    // slots nothing still to come in the graph reads (`safe_slots` of the first slots; 0: not known, nothing given);
+    // `gave`: the bytes given back. False with err when the driver refused
+    bool    elastic_shrink_in_graph(int64_t keep_bytes, int64_t & gave, int64_t & safe_slots, std::string & err);
     // maps segments back while the mapped bytes stay at most want_bytes, and refills the slots it gets back with the
     // experts they held, or the layer's most used ones not cached (Basalt's cache_regrow); a driver refusal only stops
     // the growth
