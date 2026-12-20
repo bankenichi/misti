@@ -1,16 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="misti">
   <title>misti</title>
+  <!-- A misti is a llama-alpaca cross; Misti is a stratovolcano. The mark is both: a camelid seen from the front whose
+       neck flares into a volcano's concave flanks, layered like strata, with its ears as the lit crater rim. -->
   <defs>
-    <clipPath id="misti-cone">
-      <path d="M5 55 L25 19.5 Q26.8 16.4 29.6 17.6 L32 19.2 L34.4 17.6 Q37.2 16.4 39 19.5 L59 55 Z"/>
+    <clipPath id="misti-body">
+      <path d="M5 56 C18 54.5 25.5 47 26 37 C23 35 22.5 27 23.8 19 Q23.2 10 26.4 5 Q28.6 9 29 16 Q32 18 35 16 Q35.4 9 37.6 5 Q40.8 10 40.2 19 C41.5 27 41 35 38 37 C38.5 47 46 54.5 59 56 Z"/>
     </clipPath>
   </defs>
   <rect width="64" height="64" rx="14" fill="#15171b"/>
-  <g clip-path="url(#misti-cone)">
+  <g clip-path="url(#misti-body)">
     <rect width="64" height="64" fill="#2c3138"/>
-    <rect y="31" width="64" height="8" fill="#3d444d"/>
-    <rect y="39" width="64" height="8" fill="#515a65"/>
-    <rect y="47" width="64" height="9" fill="#68727f"/>
-    <path d="M0 0 H64 V24.5 H41 L36.5 29 L32 23.5 L27.5 29 L23 24.5 H0 Z" fill="#ff7a3d"/>
+    <rect y="40" width="64" height="6" fill="#3d444d"/>
+    <rect y="46" width="64" height="5.5" fill="#515a65"/>
+    <rect y="51.5" width="64" height="5" fill="#68727f"/>
+    <path d="M0 0 H64 V19.5 H41 L38 22 L35.5 19.5 L32 22.5 L28.5 19.5 L26 22 L23 19.5 H0 Z" fill="#ff7a3d"/>
   </g>
+  <circle cx="27.2" cy="26" r="1.4" fill="#d8dee6"/>
+  <circle cx="36.8" cy="26" r="1.4" fill="#d8dee6"/>
+  <ellipse cx="32" cy="32.4" rx="4" ry="3" fill="#68727f"/>
+  <path d="M30.6 31.4 L32 32.8 L33.4 31.4 M32 32.8 V34.4" fill="none" stroke="#15171b" stroke-width="0.9" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
