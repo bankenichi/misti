@@ -3517,6 +3517,7 @@ their counters (2,048 and 64 uses in the milestone arm).
 | stack + gdnreplay + `--lazy-mode off` | 18.1 | 116.9 | 69 % | 124.7 | 255.5 | 2.07 | - | - | 1153 |
 | the same, second launch (the launcher's defaults) | 18.3 | 114.2 | 65 % | 109.5 | 198.8 | 2.13 | 51.3 | 98.7 | 1153 |
 | the launcher's defaults on the final build 6d1b06c8c | 18.0 | 122.0 | 70 % | 142.8 | 226.5 | 2.14 | - | - | 1153 |
+| the launcher's defaults with MTP instead of DFlash2, final build | 22.6 | 122.6 | 49 % | 172.6 | 168.8 | 2.33 | - | - | 1217 |
 
 `--lazy-mode off` keeps the pack's PLE table in RAM (over 4 GiB of host memory): the PLE input of a verify ubatch
 falls from 1.02 ms to 0.006 ms. It is in the launcher's defaults. Its two launches show how far one launch's decode
