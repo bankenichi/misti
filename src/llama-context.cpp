@@ -3633,7 +3633,11 @@ void llama_context::set_adapter_cvec_seq(llama_seq_id seq_id, bool enabled) {
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     // layer-major prompt order: a replayed piece's memory state was put back by replay_seek
     const int64_t t_ap0 = host_t.on ? ggml_time_us() : 0; // fork (round M): the apply's time, LLAMA_HOST_TIMING
-    if (mctx && !lm_cur.replay && !mctx->apply()) {
+    extern thread_local bool llama_hybrid_apply_timing;   // fork (round M): a hybrid-indexer memory's apply in parts
+    llama_hybrid_apply_timing = host_t.on && ubatch.n_tokens <= LLAMA_DECODE_KV_GRID_TOKENS;
+    const bool apply_ok = !mctx || lm_cur.replay || mctx->apply();
+    llama_hybrid_apply_timing = false;
+    if (!apply_ok) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
