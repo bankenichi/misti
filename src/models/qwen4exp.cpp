@@ -2349,9 +2349,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         ggml_tensor * conv_states_all = inp->mctx->get_p_l(il);
         const ggml_tensor * wc = model.layers[il].ple_conv1d;
         const int64_t n_hist_p = (hparams.ple_conv_kernel - 1) * hparams.ple_ngram_size;
+        // fork: with rs_replay (a drafter) the row is [window | pending] channels first (build_conv_state_replay)
+        const bool    replay   = cparams.rs_replay;
+        const int64_t n_rows_p = replay ? n_hist_p + (int64_t) cparams.n_rs_seq + 1 : n_hist_p;
+        ggml_tensor * win_cols = !replay ? nullptr :
+            (inp->rep_cols_r && n_hist_p == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p);
         if (n_tokens >= 17 && ubatch.n_seqs == 1 && hc == 4 && hparams.ple_conv_kernel == 4 &&
-                hparams.ple_ngram_size == 3 && !cparams.rs_replay && (n_embd == 2048 || n_embd == 2560) &&
-                hidden->type == GGML_TYPE_F32 && conv_states_all->ne[0] == n_hist_p * hc_dim &&
+                hparams.ple_ngram_size == 3 && (n_embd == 2048 || n_embd == 2560) &&
+                (!replay || (win_cols != nullptr && win_cols->ne[0] == n_hist_p && n_hist_p <= inp->n_conv)) &&
+                hidden->type == GGML_TYPE_F32 && conv_states_all->ne[0] == n_rows_p * hc_dim &&
                 ggml_nelements(wc) == 4 * hc_dim && sched != nullptr) {
             ggml_backend_dev_t dev = model.dev_layer(il);
             ggml_backend_t backend = nullptr;
@@ -2364,13 +2370,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
                 if (it == rs_rows.end()) {
                     it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, conv_states_all->ne[0], 1)).first;
                 }
+                // the conv state in Basalt's history layout ([channel][9]): the row itself, or with replay the window
+                // after the kept tokens (rep_cols), gathered channels first as build_conv_state_replay does, transposed
+                ggml_tensor * state = it->second;
+                if (replay) {
+                    ggml_tensor * hist = ggml_reshape_3d(ctx0, it->second, hc_dim, n_rows_p, 1);
+                    ggml_tensor * win  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, hist, win_cols), hc_dim, n_hist_p);
+                    state = ggml_cont(ctx0, ggml_transpose(ctx0, win));
+                }
                 ggml_tensor * w16 = wc->type == GGML_TYPE_F16 ? const_cast<ggml_tensor *>(wc) :
                     ggml_cast(ctx0, const_cast<ggml_tensor *>(wc), GGML_TYPE_F16);
                 ggml_tensor * args[8] = {
                     ggml_is_contiguous(key)    ? key    : ggml_cont(ctx0, key),
                     ggml_is_contiguous(hidden) ? hidden : ggml_cont(ctx0, hidden),
                     ggml_is_contiguous(value)  ? value  : ggml_cont(ctx0, value),
-                    it->second,
+                    state,
                     model.layers[il].ple_norm_key, model.layers[il].ple_norm_query, model.layers[il].ple_norm_conv,
                     w16,
                 };
@@ -2379,9 +2393,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
                 if (ggml_backend_supports_op(backend, out)) {
                     cb(out, "ple_post", il);
                     const size_t fs = sizeof(float);
-                    ggml_tensor * padded = ggml_view_3d(ctx0, out, n_hist_p + n_tokens, hc_dim, 1,
-                            (n_hist_p + n_tokens) * fs, (n_hist_p + n_tokens) * hc_dim * fs, n_tokens * hc_dim * fs);
-                    build_conv_state_store(inp, conv_states_all, padded, n_hist_p, 0);
+                    if (!replay) {
+                        ggml_tensor * padded = ggml_view_3d(ctx0, out, n_hist_p + n_tokens, hc_dim, 1,
+                                (n_hist_p + n_tokens) * fs, (n_hist_p + n_tokens) * hc_dim * fs, n_tokens * hc_dim * fs);
+                        build_conv_state_store(inp, conv_states_all, padded, n_hist_p, 0);
+                    } else {
+                        // build_conv_state_replay's store: the last n_dst columns of [window | x] into the cell's row,
+                        // channels first, here read from the op's rows ([channel][9 + T]) through a transposed view
+                        const int64_t n_dst = n_tokens >= 2 && n_tokens <= (int64_t) cparams.n_rs_seq + 1 ?
+                            n_hist_p + n_tokens : n_hist_p;
+                        ggml_tensor * rows = ggml_view_2d(ctx0, out, n_dst, hc_dim, (n_hist_p + n_tokens) * fs,
+                                n_tokens * hc_dim * fs + (n_hist_p + n_tokens - n_dst) * fs);
+                        ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, hc_dim, n_rows_p,
+                                conv_states_all->ne[1]);
+                        ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, hc_dim, n_dst, 1, hist_all->nb[1],
+                                hist_all->nb[2], inp->mctx->get_head() * hist_all->nb[2]);
+                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_transpose(ctx0, rows), hist_dst));
+                    }
                     return ggml_view_3d(ctx0, out, n_embd, hc, n_tokens, n_embd * fs, hc_dim * fs, 0);
                 }
             }

@@ -3165,7 +3165,7 @@ Basalt's three batch kernels (`gate_norm_kernel`, `rms_gated_kernel`, `conv_resi
 60-160 of `native_ple_postops_body.inc`, copied unchanged into `glue/ple_batch_body.inc`) run the block after its two
 projections as one internal op, `ggml_internal_ple_post` (a `GGML_OP_CUSTOM` node with that id: no new op number, no
 change to `ggml.h`). `build_ple` builds it for a prompt ubatch of one sequence and 17 tokens or more (4 streams,
-conv kernel 4, n-gram 3, hidden size 2048 or 2560, F32 streams, no replay) when the layer's GPU device takes it;
+conv kernel 4, n-gram 3, hidden size 2048 or 2560, F32 streams) when the layer's GPU device takes it;
 ggml-cuda takes it only with `GGML_CUDA_BASALT_ON=pleprompt`, so without the switch the graph keeps the generic nodes
 (IM2COL, the grouped norms, the 4-column MUL and REPEAT nodes). The op's output holds the new streams and then, per
 channel, the 9 state rows and the chunk's normalized rows; `build_conv_state_store` writes the state from that view
@@ -3176,8 +3176,8 @@ Eps is Basalt's 1e-6 (the generic nodes use the model's RMS eps). ON line `ggml_
 N: ...`; uses counted in tokens (`ggml_cuda_basalt: pleprompt: N uses (M tokens)`). CPU checks: `test-ple-post` (the
 CPU op against `build_ple`'s nodes in double, nmse about 1e-13 on 40, 5 and 21 tokens, both hidden sizes) and
 `test-backend-ops -o ggml_internal_ple_post` (3 cases, the card against the CPU when a card runs it). The generic
-nodes still run for a ubatch of several sequences, one of fewer than 17 tokens (decode and verify windows), a replay
-ubatch (`rs_replay`) and a layer on the CPU; `hcprompt`'s BF16 streams are cast to F32 before the block
+nodes still run for a ubatch of several sequences, one of fewer than 17 tokens (decode and verify windows) and a
+layer on the CPU; `hcprompt`'s BF16 streams are cast to F32 before the block
 (`hc_flush`), so it combines with `hcprompt`. A job that asserts uses must send a one-sequence prompt.
 
 **Where the full stack's 150k read spends its card time (job `one512_m9` at 129d17961, read with node names).** The
@@ -3197,7 +3197,7 @@ order. Rows of one op and name summed; the attention and GDN rows are one per la
 | GATED_DELTA_NET f32 (the GDN layers) | 5.9 % | 29.2 | `gdnprompt` (default on) | **no**: its log line never appears (replay graph, below) |
 | HC_MIX f32 [hc_read] | 4.9 % | 24.6 | `hcprompt` | yes (its counter; the f32 and BF16 rows not separable from it) |
 | HC_MIX bf16 [hc_read] | 3.4 % | 16.7 | `hcprompt` | yes |
-| IM2COL f32 (the PLE conv) | 3.0 % | 14.8 | `pleprompt` (built after this run) | not in this build; would not take it here either (replay, below) |
+| IM2COL f32 (the PLE conv) | 3.0 % | 14.8 | `pleprompt` (built after this run) | not in this build; takes the replay graph since the last commit (below) |
 | MUL f32 [ffn_moe_weighted] | 2.7 % | 13.4 | none: Basalt's `moe_combine` (or its hc write) sums the experts | no switch |
 | MUL_MAT i8 [linear_attn_out] | 2.5 % | 12.3 | `q8prompt` | yes (its counter) |
 | MUL_MAT i8 [z] | 2.3 % | 11.3 | `q8prompt` | yes |
@@ -3223,10 +3223,14 @@ close to Basalt's on these shapes, so at most a few percent of the read moves.
 `build_conv_state_replay`'s `CONT(transpose(concat(window rows, x)))` (the CONT [conv_input] row) and the GDN op keeps
 the replay inputs, so `gdnprompt`'s matcher (a CONCAT on dim 0 of the state and the transposed qkv, no replay)
 never matches and the GDN chain runs on generic nodes (GATED_DELTA_NET, SSM_CONV, the CONT, the q/k norms and the
-small nodes in the 30.6 %). `pleprompt` excludes `rs_replay` for the same reason (the replay store writes the window
-channels-first through the window-column input). Both need a replay form: the window gathered and transposed into
-Basalt's history layout (`[channel][9]`, `[channel][3]`), and the replay store fed from the op's rows. Not done in
-this round (no card to check a conv state that only a decode after the prompt reads).
+small nodes in the 30.6 %). `pleprompt` first excluded `rs_replay` for the same reason; **it now takes the replay
+graph** (this round's last commit, checked on the CPU, not run on the card): the op's state is the window after the
+kept tokens, gathered channels first from the `[window | pending]` row through `rep_cols_p` as
+`build_conv_state_replay` gathers it and transposed into Basalt's `[channel][9]` layout (a 9 x 4 n_embd CONT), and
+the replay store copies the last `n_dst` columns (9, or 9 + T for a chunk the rule keeps) from the op's rows through a
+transposed view into the cell's row, as the generic store does from `[window | x]`. `test-ple-post` checks both
+views against the generic columns (a row of 26 columns, 40, 17 and 33 tokens). `gdnprompt` still needs the same
+replay form for the GDN chain (its matcher and the GDN op's replay inputs); not done in this round.
 
 What Basalt does differently at the graph level, from its source (`prefill/`): the GDN layers run as one chain on
 its prompt kernels (`prefill/gdn.cpp` calls them for every chunk: there is no graph form to miss); the routed

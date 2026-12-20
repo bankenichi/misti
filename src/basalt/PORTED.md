@@ -798,7 +798,7 @@ Round M hooks (the hook table's rows of `qsarows` and `qsaselect`):
 | `tests/test-backend-ops.cpp`, `tests/CMakeLists.txt` | the cases, the targets | `test_qsa_select`, `test-qsa-select` | the card against the CPU; the CPU against a brute force of Basalt's rule |
 | `ggml/src/ggml-cuda/internal-ops.cu`, `ggml/src/ggml-cpu/ops.cpp` | the internal-op tables | `"ggml_internal_ple_post"`, `ggml_compute_forward_internal_ple_post` | the PLE block as one op on the card (`pleprompt`) and its CPU reference |
 | `ggml/src/ggml-cuda/basalt-wgemm.cu`, `.cuh`, `ggml/src/ggml-cuda/basalt/CMakeLists.txt` | the switch table, the targets | `pleprompt`, `GGML_CUDA_BASALT_SW_PLEPROMPT`, `ggml-basalt-ple` | the switch and the target |
-| `src/models/qwen4exp.cpp` | `build_ple` | `"ggml_internal_ple_post"`, `build_conv_state_store(inp, conv_states_all, padded` | a prompt ubatch's PLE block as the op; the conv state written from its output |
+| `src/models/qwen4exp.cpp` | `build_ple` | `"ggml_internal_ple_post"`, `build_conv_state_store(inp, conv_states_all, padded`, `inp->rep_cols_p` | a prompt ubatch's PLE block as the op; the conv state written from its output, with `rs_replay` too (the window as the state, the replay store from the op's rows) |
 | `tests/test-backend-ops.cpp`, `tests/CMakeLists.txt` | the cases, the targets | `test_ple_post`, `test-ple-post` | the card against the CPU; the CPU against `build_ple`'s nodes |
 
 Round M, the decode step's kernel (`docs/development/basalt-port.md`, "Round M: the decode step"):
