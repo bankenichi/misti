@@ -21,6 +21,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -42,10 +43,19 @@ constexpr int64_t LLAMA_ELASTIC_KV_FLOOR_SLOTS = 4096;
 constexpr int64_t LLAMA_ELASTIC_KV_GROW_SLOTS  = 4096;
 constexpr int64_t LLAMA_ELASTIC_KV_GRID      = 256;   // the cell grid of a grow's fallback (kv_fit's search)
 constexpr int64_t LLAMA_ELASTIC_RESERVE_MIB  = 1024;  // --vram-reserve-mib's default
+// round M: the reserve is not part of the card (the backend takes it off the device, llama_vram_reserve_set), so the
+// manager never sees it. What it keeps free ON the card is this margin (LLAMA_ELASTIC_MARGIN_MIB): what a graph
+// allocates while it runs (nothing can move then) comes out of it, and a check after the graph restores it. It rises
+// to what the graphs were seen to take and falls back slowly
+constexpr int64_t LLAMA_ELASTIC_MARGIN_MIB   = 128;
+// while a prompt batch runs the margin is this much larger (LLAMA_ELASTIC_PROMPT_MARGIN_MIB): its graphs are the ones
+// that allocate (a pool past its measured rate at a new depth, a kernel's first scratch), and the slots given for it
+// come back at the first decode steps after the prompt
+constexpr int64_t LLAMA_ELASTIC_PROMPT_MARGIN_MIB = 256;
 // the run-time guard (llama_elastic_kv::guard): a read every this many decode calls, a regrow once the free memory is
 // this far above the reserve (the fork's figures: a read costs tens of microseconds; the hysteresis keeps a desktop
 // that moves by a few tens of MiB from making the cache give and take slots back and forth)
-constexpr int64_t LLAMA_ELASTIC_GUARD_EVERY      = 64;
+constexpr int64_t LLAMA_ELASTIC_GUARD_EVERY      = 8; // decode calls between two reads (a read is one NVML query)
 constexpr int64_t LLAMA_ELASTIC_GUARD_HYST_MIB   = 256;
 
 // the backend's elastic buffers (ggml_backend_reg_get_proc_address), null when its device has none
@@ -171,11 +181,29 @@ struct llama_elastic_kv {
     std::function<void()> drain;       // the context's work in flight lands (llama_context::synchronize)
     int64_t floor     = LLAMA_ELASTIC_KV_FLOOR;
     int64_t step      = LLAMA_ELASTIC_KV_GROW;
-    int64_t reserve   = LLAMA_ELASTIC_RESERVE_MIB << 20;
+    int64_t reserve   = LLAMA_ELASTIC_MARGIN_MIB << 20;  // round M: the margin kept free on the card (see above)
+    int64_t margin_base  = LLAMA_ELASTIC_MARGIN_MIB << 20;
+    int64_t prompt_extra = LLAMA_ELASTIC_PROMPT_MARGIN_MIB << 20;
+    int64_t extra        = 0;                             // prompt_extra while a prompt batch runs, else 0
+    int64_t card_reserve = 0;                             // what the backend took off the device, for the log lines
+    uint64_t (*in_graph)() = nullptr;                     // the backend's bytes allocated inside graphs, read and reset
+    int64_t  in_graph_bytes = 0, in_graph_most = 0;
+    int      quiet_checks   = 0;
     int64_t max_cells = 0;
     size_t  gran      = 0;
 
     bool settled = false; // the cache took the VRAM above the reserve once (its warm start ran)
+
+    // fork (Basalt port round M, LLAMA_ELASTIC_ALLOC_ROOM=1, the fit's order): `hold` from a yield to the settle after
+    // it (the load's last allocations): release and the guard map nothing back, so the load never takes more than the
+    // final footprint; `busy` while the manager moves memory (the room hook does nothing then); `owed` after slots
+    // were given for the room, the guard may map them back once the room is past its hysteresis
+    bool hold      = false;
+    bool hold_on   = false; // the switch: yield sets hold only with it
+    int  busy      = 0;
+    bool owed      = false;
+    uint64_t n_room_calls = 0, n_room_yields = 0;
+    int64_t  room_given   = 0;
 
     // the run-time guard's state (guard): how many decode calls since its last read, and whether it last found the card
     // below the reserve with nothing left to give (logged once until the room is back)
@@ -211,6 +239,17 @@ struct llama_elastic_kv {
     bool release(int64_t cells, std::string & err);
     // Basalt's cache_regrow_side: the cache maps the free VRAM above the reserve again and refills those slots
     bool regrow(std::string & err);
+    // how regrow, settle and the guard give the room to the cache: in passes of 3/4 of the free memory above the
+    // reserve, read again after each pass, so what a pass takes beyond the bytes it maps never comes out of the reserve
+    bool map_room(std::string & err, bool settling = false);
+    uint64_t n_map_passes = 0;
+    // the last KV mapping (Basalt's kv_mapped_at): a reading taken within 15 ms of it does not show it yet on a driver
+    // that pages device memory
+    std::chrono::steady_clock::time_point t_mapped {};
+    bool mapped_recently() const {
+        return t_mapped != std::chrono::steady_clock::time_point {} &&
+            std::chrono::steady_clock::now() - t_mapped < std::chrono::milliseconds(15);
+    }
     // at load, after the compute buffers: the cache takes the VRAM above the reserve (its warm start follows); called
     // again after yield and later allocations, it takes the room left, or gives back what they took of the reserve
     bool settle(std::string & err);
@@ -224,6 +263,10 @@ struct llama_elastic_kv {
     // `hysteresis` above the reserve again after such a yield, the cache maps the room back (regrow). One stderr line per
     // event. `force`: read now (a prompt batch); otherwise every LLAMA_ELASTIC_GUARD_EVERY calls
     bool guard(bool force, std::string & err);
+    // fork (round M): "yield first, then allocate": before a device allocation of `bytes` outside a graph (the CUDA
+    // backend's room hook), the cache gives granules until the free memory less `bytes` is at the reserve, down to its
+    // floor. One stderr line per allocation that took slots
+    bool make_room(size_t bytes, std::string & err);
     void log_stats() const;
     // Basalt's start line (log_elastic_kv_ceiling): the cells the KV can reach before the cache meets its floor
     int64_t ceiling() const;
@@ -232,5 +275,5 @@ struct llama_elastic_kv {
     // below the reserve (settle, guard): the cache gives granules until the free memory read again is at the reserve or
     // the cache is at its floor. The device reads 0 free once the process asked for more than the card has (the
     // driver's system-memory fallback holds the rest), so one cut by the shortfall seen can leave the reserve short
-    bool give_to_reserve(std::string & err);
+    bool give_to_reserve(std::string & err, int64_t need = 0);
 };

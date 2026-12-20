@@ -3395,7 +3395,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     if (tail_verify) {
                         static float * scratch = nullptr; static int tag = 0;
                         const size_t cap = (size_t) 32*1024*1024;
-                        if (!scratch) { CUDA_CHECK(cudaMalloc(&scratch, 4*cap)); }
+                        if (!scratch) { CUDA_CHECK(ggml_cuda_card_malloc(&scratch, 4*cap, "fusion scratch")); }
                         const size_t need = ggml_nelements(n[8])*sizeof(float);
                         if (need <= cap && tag < 1000000) {
                             float * scratch2 = (float *) ((char *) scratch + cap);
@@ -3770,7 +3770,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 // GGML_CUDA_MOE_EP_VERIFY=1: run the fused kernel into scratch, run the unfused nodes, compare bit-for-bit at the output
                 if (ggml_cuda_moe_ep_verify_mode() != 0) {
                     static float * scratch = nullptr; static int tag = 0;
-                    if (!scratch) { CUDA_CHECK(cudaMalloc(&scratch, (size_t) 32*1024*1024)); }
+                    if (!scratch) { CUDA_CHECK(ggml_cuda_card_malloc(&scratch, (size_t) 32*1024*1024, "fusion scratch")); }
                     const size_t need = ggml_nelements(match.dst)*sizeof(float);
                     if (need <= (size_t) 32*1024*1024 && tag < 1000000) {
                         ggml_tensor tmp = *match.dst;
@@ -4288,7 +4288,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &ep_out2, 1)) {
         if (ggml_cuda_moe_ep_verify_mode() != 0) {
             static float * scratch = nullptr; static int tag = 0;
-            if (!scratch) { CUDA_CHECK(cudaMalloc(&scratch, (size_t) 32*1024*1024)); }
+            if (!scratch) { CUDA_CHECK(ggml_cuda_card_malloc(&scratch, (size_t) 32*1024*1024, "fusion scratch")); }
             ggml_tensor * mul_n = cgraph->nodes[i + 2];
             if (ggml_nelements(mul_n)*sizeof(float) <= (size_t) 32*1024*1024 && tag < 1000000 &&
                     ggml_cuda_op_rms_norm_scale_mul_fused(*cuda_ctx, node, cgraph->nodes[i + 1], mul_n, scratch)) {

@@ -2069,11 +2069,24 @@ struct llama_moe_cache::impl {
             if (g.n_slots == 0 || g.ref[0]->ne[2] != prof.n_expert) {
                 continue;
             }
+            // the empty slots that have memory: all of them at a load; with the elastic order (the cache takes its room
+            // last, in passes) the ones the first decodes left empty and the ones each pass backs
+            std::vector<int32_t> free_slots;
+            for (int32_t s = g.lru.n_retired; s < g.n_slots; ++s) {
+                const bool lent = g.lru.n_lent > 0 && s >= g.lru.lent0 && s < g.lru.lent0 + g.lru.n_lent;
+                if (g.lru.key_of[s] < 0 && !lent) {
+                    free_slots.push_back(s);
+                }
+            }
+            if (free_slots.empty()) {
+                continue;
+            }
             std::vector<std::pair<float, int32_t>> cand; // share, key
             for (int32_t il : g.layers) {
+                const int32_t * sm = g.lru.slot_map[il];
                 for (int32_t e = 0; e < prof.n_expert; ++e) {
                     const float p = prof.p[(size_t) il*prof.n_expert + e];
-                    if (p > 0.0f) {
+                    if (p > 0.0f && sm != nullptr && sm[e] >= g.n_slots) { // not cached
                         cand.emplace_back(p, g.lru.make_key(il, e));
                     }
                 }
@@ -2081,13 +2094,17 @@ struct llama_moe_cache::impl {
             std::sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) {
                 return a.first != b.first ? a.first > b.first : a.second < b.second;
             });
-            cand.resize(std::min(cand.size(), (size_t) g.lru.live()));
+            cand.resize(std::min(cand.size(), free_slots.size()));
             // place in order of increasing share (the list order), upload in file order: layer, tensor, expert, so an
             // uncached model file is read forwards instead of in the order of the shares
             std::vector<std::array<int32_t, 3>> ups; // layer, expert, slot
             ups.reserve(cand.size());
+            size_t i_free = 0;
             for (auto it = cand.rbegin(); it != cand.rend(); ++it) {
-                ups.push_back({ g.lru.key_layer(it->second), g.lru.key_expert(it->second), g.lru.place(it->second, it->first) });
+                const int32_t s = free_slots[i_free++];
+                if (g.lru.place_at(s, it->second, it->first)) {
+                    ups.push_back({ g.lru.key_layer(it->second), g.lru.key_expert(it->second), s });
+                }
             }
             std::sort(ups.begin(), ups.end());
             for (size_t i0 = 0; i0 < ups.size(); ) {
@@ -2129,7 +2146,10 @@ struct llama_moe_cache::impl {
             }
             n_placed += ups.size();
         }
-        n_warm_placed = n_placed;
+        n_warm_placed += n_placed;
+        if (n_placed == 0 && n_warm_placed > 0) {
+            return; // a later settle with no empty slot
+        }
         LLAMA_LOG_INFO("%s: MoE cache warm start: %zu experts (%.2f MiB) placed from the profile in %.1f s\n", __func__,
             n_placed, bytes/1024.0/1024.0, (ggml_time_us() - t_start)/1e6);
     }
@@ -3508,7 +3528,10 @@ struct llama_moe_cache::impl {
         return base != nullptr && base->buffer != nullptr ? base : nullptr;
     }
 
-    // the bytes a prompt loan can hold now: the slots below the ring above the retired ones and a layer's experts
+    // the bytes a prompt loan is planned on now: the slots below the ring above the retired ones and a layer's experts,
+    // less the 128 slots Basalt's loan leaves (plan_lend's k + 128 <= slots; elastic_floor_slots counts them too). pp_lend
+    // itself lends up to the layer's experts, so a later chunk of a batch that asks for a little more than the first, or
+    // a cut for the card's margin while the batch runs, finds those slots
     size_t pp_lendable() const {
         if (!stream || lm_on) {
             return 0;
@@ -3522,7 +3545,7 @@ struct llama_moe_cache::impl {
         if (base == nullptr) {
             return 0;
         }
-        const int64_t n = (int64_t) stream_ring0(g) - g.lru.n_retired - stream_n_expert(g);
+        const int64_t n = (int64_t) stream_ring0(g) - g.lru.n_retired - stream_n_expert(g) - 128;
         return n > 0 ? (size_t) n*base->nb[2] : 0;
     }
 
@@ -4016,7 +4039,8 @@ struct llama_moe_cache::impl {
             init_tier();
         }
         if (elastic_prefill_due) {
-            elastic_prefill_due = false;
+            // at every settle (the manager settles in passes, and again after what a yield made room for): the warm
+            // start fills the slots that are empty, the first time all of them
             prefill();
         }
         const group & g = groups[elastic_group];

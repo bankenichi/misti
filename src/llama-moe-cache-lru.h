@@ -262,6 +262,18 @@ struct moe_cache_lru {
         return true;
     }
 
+    // a warm start into a cache in use (the elastic order backs most slots after the first decodes ran on the floor's):
+    // the empty slot s gets key with at least the CRF its profile frequency p predicts; false as in put
+    bool place_at(int32_t s, int32_t key, float p) {
+        const int32_t * sm = slot_map[key_layer(key)];
+        if (s < n_retired || s >= n_slots || key_of[s] >= 0 || sm == nullptr || sm[key_expert(key)] < n_slots) {
+            return false;
+        }
+        crf[key]      = std::max(crf[key], std::max(1.0f, steady_crf(p)));
+        last_use[key] = std::max<int64_t>(last_use[key], 0);
+        return put(s, key);
+    }
+
     // design d, before lend(first, n_slots): the experts in [first, n_slots) that their layers used lately trade places
     // with less-used experts of the same layer below first (Basalt's plan_routed_trades, one layer at a time, with the
     // decayed CRF as the recent routing, or the caller's use_of [n_layer*n_expert] when given: the adaptive tier's

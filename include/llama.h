@@ -1252,6 +1252,13 @@ extern "C" {
     LLAMA_API bool llama_elastic_yield (struct llama_context * ctx);
     LLAMA_API bool llama_elastic_settle(struct llama_context * ctx);
 
+    // the card (fork): `mib` of each GPU are not part of it. The backend reports the device's total and free memory
+    // without them and holds every device allocation against what is left, the card's own free memory read from the
+    // driver (other programs counted): a 16 GiB device with 1 GiB reserved is a 15 GiB card to everything that loads
+    // and runs on it, and with 10 GiB reserved a 6 GiB card. Set before the model loads (--vram-reserve-mib does); a
+    // context with an elastic KV sets its own --vram-reserve-mib (1,024 by default) when it is made [EXPERIMENTAL]
+    LLAMA_API void llama_vram_reserve_set(int32_t mib);
+
     // the card's budget (fork): the last act of a load, after every context of the process exists (the target, a draft
     // or MTP context, a projector) and any warm-up ran. Runs the scheduler reserves that switches set since the contexts
     // were made (a drafter's taps change the target's graphs), settles the elastic MoE cache, reads the device's free

@@ -40,6 +40,7 @@
 #endif // defined(GGML_USE_HIP)
 
 #include "ggml-common.h"
+#include "ggml-cuda-card.h"
 
 #define STRINGIZE_IMPL(...) #__VA_ARGS__
 #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
@@ -1594,7 +1595,18 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+
+    // fork (Basalt port round M, LLAMA_ELASTIC_ALLOC_ROOM): a pool that maps its memory in steps (VMM) grows to `bytes`
+    // in all outside a graph, after the caller's room hook (ggml_backend_cuda_set_alloc_room) made the room; the bytes
+    // mapped; the most in use since the last read (read and reset)
+    virtual bool   reserve(size_t bytes) { GGML_UNUSED(bytes); return false; }
+    virtual size_t mapped() const { return 0; }
+    virtual size_t take_peak() { return 0; }
 };
+
+// fork (round M): the room hook's call before a device allocation of `bytes` (cudaMalloc or a pool's growth outside a
+// graph); a no-op inside a graph, on another thread than the hook's, or with no hook set
+void ggml_cuda_alloc_room(int device, size_t bytes);
 
 template<typename T>
 struct ggml_cuda_pool_alloc {
@@ -1836,7 +1848,7 @@ struct ggml_backend_cuda_context {
                 cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
 #endif
             }
-            CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
+            CUDA_CHECK(ggml_cuda_card_malloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device], "cuBLAS workspace"));
             CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
 #endif
         }

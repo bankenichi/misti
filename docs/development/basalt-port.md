@@ -2791,6 +2791,72 @@ What it says:
   arm failed its engagement check because the counter printed before a prompt's loan returned (fixed in
   5d89c6644: it prints at the returns too). The exit code does not yet separate an invalid arm from a broken script.
 
+### Round M: the fit, the card without its reserve (2026-12-14 and 15)
+
+Round L's job broke the reserve in 20 of 24 arms, and the manager's answer to that was a threshold it watched and
+yielded at after the fact. The requirement, as set: with N MiB reserved the fork works on a card of (device - N) MiB.
+The reserve is not a line the fork watches. It is memory the fork cannot see, cannot allocate and cannot fail over,
+whatever N is and whatever other processes hold. Basalt's run in the same job never fell below 1,037 MiB free.
+
+What the code does (hook features `card-reserve`, `alloc-room`, `prompt-lend`):
+
+- **The backend's card.** `--vram-reserve-mib N` calls `llama_vram_reserve_set(N)` while the arguments are read, so the
+  load is already on the smaller card; a model load and an elastic context set it again (`GGML_CUDA_CARD_RESERVE_MIB`
+  for a program that calls neither). The CUDA backend reads the card from NVML, the driver's figure for the whole card
+  with every process on it (on Windows the runtime's own figure is a per-process budget), and both memory queries
+  report total and free less the reserve. The layer fit, the cache's size and the elastic manager size themselves to
+  that card without knowing of a reserve. At load the backend prints `... is a N MiB card with ...`.
+- **The gate.** Every device allocation the backend makes itself goes through `ggml_cuda_card_take`: the device
+  buffers, the VMM pool's growth, the elastic arenas' mappings, the cuBLAS workspace, the fusion and Q1 scratch and
+  the ported kernels' own buffers (seven fork lines in three of Basalt's files, listed in `PORTED.md`). It calls the
+  room hook first (outside a graph the expert cache gives slots, `LLAMA_ELASTIC_ALLOC_ROOM=1`) and then compares the
+  size with the card's free memory. What does not fit is that allocation's out of memory, as on a card of that
+  size. A pool growth outside a graph is committed at once, so the next reading of the card has it.
+- **The manager's margin.** The elastic manager holds no reserve. It keeps a margin free on the card: 128 MiB, and 256
+  MiB more while a prompt batch runs; the margin rises by what graphs were granted inside them and decays after quiet
+  readings. It reads the card before every prompt batch, after every prompt ubatch and every 8 decode calls, and after
+  a prompt the cache takes its slots back.
+- **The lent prompt path.** A loan leaves 128 slots, Basalt's rule (`serve/loans.cpp`, `plan_lend`: `k + 128 <=
+  slots`). A planned chunk whose loan fails gets no device buffer in its place (`GGML_BACKEND_LEND_NONE`); the batch's
+  entries leave the memory and the batch runs again, first in the chunks the cache lends now (Basalt's `lend()`
+  plans a part's loan again), then in ubatches on the context's own buffers. `LLAMA_PROMPT_LEND_TEST_REFUSE=N` gives
+  the Nth chunk no loan, once, for the job's arm.
+
+Measured on the card (the 512k daily configuration, 524,288 cells; the requests: a short prompt, a 150k read, a
+64-token turn and a 13k read on the cached conversation; free VRAM from `nvidia-smi` over the server's life). The
+build is the card and the margin, before the lent path's change. Both arms set `LLAMA_ELASTIC_ALLOC_ROOM=1`. The
+default arm is `--ubatch-fit-cells 65536` on the base flags; the stack adds the pack's DFlash2 drafter (n-max 7,
+`--spec-draft-ctx-rows --spec-draft-tap-rows --spec-draft-cumulative`), `--prompt-warmup`, `LLAMA_QSA_IDS=1`,
+`LLAMA_SHAPE_GRAPHS=draft,verify`, `LLAMA_PROMPT_LEND=1`, `LLAMA_PLE_AHEAD=1`, `LLAMA_ELASTIC_KV_SLOTS=1` and
+`LLAMA_MOE_CACHE_LOAN_REFILL=1`, without the ubatch fit. These arms carry a per-node VRAM trace, so they give no
+speed figures.
+
+| arm | reserved, MiB | free at load, MiB | least free, MiB | result |
+|---|---|---|---|---|
+| default | 1,024 | 1,247 | 1,216 | held |
+| stack | 3,072 | 3,280 | 3,135 | held |
+| stack | 1,024 | 1,239 | 918 for 1.0 s, in the 150k read | below the reserve |
+| stack, a second run with per-process counters | 1,024 | | 761 for 2.0 s, in the 150k read | below the reserve |
+
+What the second run shows, from the per-process dedicated-memory counters sampled beside it: in the 2 s of the dip a
+browser and a desktop application grew by 728 MiB together (287 to 665 and 349 to 699 MiB) while the server's own
+figure did not move (13,462 to 13,400 MiB); at its next reading, one prompt chunk later, the server gave memory back
+(12,820 MiB). So the server's own allocations stayed on its card in every arm, and what is still open is the time to
+answer: another process that grows while a prompt graph runs is answered at the next reading, a chunk of 8,192 to
+16,384 tokens later (2 to 4 s at this build's read speed), and until then only the margin absorbs it. Shorter
+graphs (the prompt kernels of this round) shorten that; a reading inside a graph does not exist yet.
+
+The same run failed one request ("Compute error"), after the burst. The plan had lent every lendable slot to the
+first of two 8,192-token chunks; the second chunk's graph asked for slightly more, the loan failed, the buffer
+type fell back to a 4,301.5 MiB device allocation, the gate refused it and the graph was not allocated. The lent
+path's change above answers it. **It is built and not yet run on the card**: its job was cancelled before a
+result. Its arm (`fit_stack_again`, the 4th chunk given no loan, the batch's second run asserted in the log) is in
+the round's job.
+
+Not yet answered: a pool growth inside a graph that the gate refuses still aborts the process (`out of memory: a
+growth of ... does not fit the card`), since a graph cannot be run again from inside the backend; and speed was not
+measured with these builds, so what the margin and the 128-slot slack cost is not known.
+
 ## Not yet ported
 
 - **Round B:** the adaptive tier with heat swaps and its bus budget (the card budget and the elastic KV are in, see

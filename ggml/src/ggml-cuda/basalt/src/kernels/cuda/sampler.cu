@@ -48,6 +48,7 @@
 #include <mutex>
 #include <vector>
 #include "basalt/log.hpp"
+#include "../../../../ggml-cuda-card.h" // fork: device allocations are on the card
 
 namespace basalt::kernels {
 namespace {
@@ -1414,7 +1415,7 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     if (slot->done == nullptr) {
         unsigned* d = nullptr;
         // zeroed in the stream's own order: a non-blocking stream does not wait for the legacy stream
-        if (cudaMalloc(&d, kSplitMaxRows * sizeof(unsigned)) != cudaSuccess ||
+        if (ggml_cuda_card_malloc(&d, kSplitMaxRows * sizeof(unsigned), "sampler") != cudaSuccess ||
             cudaMemsetAsync(d, 0, kSplitMaxRows * sizeof(unsigned), (cudaStream_t) stream) != cudaSuccess) {
             (void) cudaGetLastError();
             if (d != nullptr) cudaFree(d);
@@ -1429,10 +1430,10 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     size_t want = 2 * slot->entries < kCap ? 2 * slot->entries : kCap;
     if (want < entries) want = entries;
     int2* ptr = nullptr;
-    if (cudaMalloc(&ptr, want * sizeof(int2)) != cudaSuccess) {
+    if (ggml_cuda_card_malloc(&ptr, want * sizeof(int2), "sampler") != cudaSuccess) {
         (void) cudaGetLastError();
         want = entries;
-        if (cudaMalloc(&ptr, want * sizeof(int2)) != cudaSuccess) {
+        if (ggml_cuda_card_malloc(&ptr, want * sizeof(int2), "sampler") != cudaSuccess) {
             (void) cudaGetLastError();
             slot->failed = entries;
             return nullptr;
@@ -1821,7 +1822,7 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
         size_t temp = 0;
         const size_t bytes = wide_set_bytes(n_vocab, temp);
         void* base = nullptr;
-        if (bytes == 0 || stream_capturing(stream) || cudaMalloc(&base, bytes) != cudaSuccess) {
+        if (bytes == 0 || stream_capturing(stream) || ggml_cuda_card_malloc(&base, bytes, "sampler") != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
@@ -2148,7 +2149,7 @@ SamplerParams* rows_params_device(void* stream) {
     for (const Slot& sl : slots)
         if (sl.device == device && sl.stream == stream) return sl.ptr;
     SamplerParams* d = nullptr;
-    if (cudaMalloc((void**) &d, kSplitMaxRows * sizeof(SamplerParams)) != cudaSuccess) {
+    if (ggml_cuda_card_malloc((void**) &d, kSplitMaxRows * sizeof(SamplerParams), "sampler") != cudaSuccess) {
         (void) cudaGetLastError();
         return nullptr;
     }

@@ -376,6 +376,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
     }
 }
 
+void llama_vram_reserve_apply(); // llama-context.cpp: the card's reserve, set again once the backends are there
+
 static struct llama_model * llama_model_load_from_file_impl(
         struct gguf_context * metadata,
         llama_model_set_tensor_data_t set_tensor_data,
@@ -384,6 +386,7 @@ static struct llama_model * llama_model_load_from_file_impl(
         std::vector<std::string> & splits,
         FILE * file,
         struct llama_model_params params) {
+    llama_vram_reserve_apply(); // fork: the load is on the card (the device without its reserve)
     {
         int n_sources_defined = 0;
         if (metadata != nullptr) {

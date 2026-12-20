@@ -397,7 +397,9 @@ extern "C" {
 
     // fork (round L piece 3): a buffer type that the backends take for base (base's interface and context) and that
     // allocates through a lender: lend(user_data, size) gives size bytes of memory or NULL, wrap(buft, ptr, size) makes
-    // a buffer of type buft over it that does not own it; when either gives NULL, base allocates the buffer
+    // a buffer of type buft over it that does not own it; when either gives NULL, base allocates the buffer. A lender
+    // that gives GGML_BACKEND_LEND_NONE has no memory and wants none allocated in its place: the allocation fails
+    #define GGML_BACKEND_LEND_NONE ((void *) 1)
     typedef void *                (*ggml_backend_lend_fn)(void * user_data, size_t size);
     typedef ggml_backend_buffer_t (*ggml_backend_wrap_fn)(ggml_backend_buffer_type_t buft, void * ptr, size_t size);
     GGML_API ggml_backend_buffer_type_t ggml_backend_lend_buft_new(ggml_backend_buffer_type_t base, ggml_backend_lend_fn lend,

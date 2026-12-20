@@ -2920,6 +2920,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("--vram-reserve-mib must be 0 or more");
             }
             params.vram_reserve_mib = value;
+            llama_vram_reserve_set(value); // the card is the device without it from here on, the load included
         }
     ).set_env("LLAMA_ARG_VRAM_RESERVE_MIB"));
     add_opt(common_arg(

@@ -495,10 +495,10 @@ argmax-cluster	tests/test-backend-ops.cpp	make_test_cases_eval	test_argmax\(GGML
 greedy-batch	src/llama-graph.cpp	llm_graph_context::build_sampling	llama_sampler_backend_greedy_lean\(s->second\)	1	required	every output row's chain lean: one argmax over all the rows (Basalt port D3, 2026-12-14)
 greedy-batch	src/llama-graph.cpp	llm_graph_context::build_sampling	LLAMA_SAMPLER_GREEDY_BATCH	1	required	the switch, on by default
 greedy-batch	src/llama-graph.h	(file)	ggml_tensor \*\s+t_sampled_rows	1	required	the rows' tokens in one tensor
-greedy-batch	src/llama-context.cpp	llama_context::decode	res->t_sampled_rows != nullptr	1	required	one copy of the rows' tokens
+greedy-batch	src/llama-context.cpp	llama_context::decode_once	res->t_sampled_rows != nullptr	1	required	one copy of the rows' tokens
 greedy-batch	src/llama-sampler.cpp	(file)	bool llama_sampler_backend_greedy_lean\(const llama_sampler \* smpl\)	1	required	the test of a chain for the batched rows
 greedy-batch	tests/test-backend-sampler.cpp	(file)	test_multi_output_greedy_token_only	2	required	the token-only rows against a context without samplers, in ubatches of 2
-mtp-shape-graphs	src/llama-context.cpp	llama_context::decode	mtp_chain_entry_for\(ubatch.n_tokens, true\)	1	required	a plain draft decode of a few rows on the graph of its row count (Basalt port D3, 2026-12-14)
+mtp-shape-graphs	src/llama-context.cpp	llama_context::decode_once	mtp_chain_entry_for\(ubatch.n_tokens, true\)	1	required	a plain draft decode of a few rows on the graph of its row count (Basalt port D3, 2026-12-14)
 mtp-shape-graphs	src/llama-context.cpp	llama_context::mtp_chain_entry_for	ggml_backend_sched_set_deferred_host_uploads\(e.sched.get\(\), true\)	1	required	the plain entries' schedulers set up as the context's own
 mtp-shape-graphs	src/llama-context.cpp	llama_context::llama_context	LLAMA_MTP_SHAPE_GRAPHS	1	required	the switch, on by default
 mtp-shape-graphs	src/llama-context.cpp	llama_context::memory_update	for \(auto & \[key, e\] : mtp_chain_cache\)	1	required	a memory update drops the per-shape graphs' reuse too
@@ -679,7 +679,7 @@ gdn-basalt-window	tests/test-backend-ops.cpp	(file)	\bnew test_gdn_window\(	9	re
 graph-mem-report	src/llama-context.cpp	sched_reserve	LLAMA_GRAPH_MEM_REPORT	1	required	diagnostic: the prompt graph's compute buffer peak and what is live at it (off unless set)
 graph-mem-report	src/llama-context.cpp	(file)	\bllama_graph_mem_report\(	2	required	
 prompt-layer-major	src/llama-context.cpp	(file)	\bLLAMA_PROMPT_LAYER_MAJOR\b	1	required	prefill row 4b: Basalt's layer-major prompt order (opt-in)
-prompt-layer-major	src/llama-context.cpp	decode	\blm_prefix\(	1	required	the groups before the last run before decode's loop
+prompt-layer-major	src/llama-context.cpp	decode_once	\blm_prefix\(	1	required	the groups before the last run before decode's loop
 prompt-layer-major	src/llama-context.cpp	process_ubatch	lm_cur\.replay	1	required	a replayed piece does not apply its slot again
 prompt-layer-major	src/llama-context.cpp	graph_params	lm_cur\.boundary	1	required	
 prompt-layer-major	src/llama-graph.h	(file)	\blm_boundary\b	2	required	
@@ -775,7 +775,7 @@ ubatch-fit	src/llama-memory-hybrid.cpp	(file)	mem_attn->(set_reserve_cells|n_kv_
 ubatch-fit	src/llama-memory-hybrid-idx.cpp	(file)	mem_idx->set_reserve_cells\(|idx->get_reserve_cells\(\)	2	required	the indexer cache and its pools follow the attention cache's reserve cells
 ubatch-fit	src/llama-context.cpp	(file)	ubatch fit ON: |ubatch fit OFF 	2	required	engagement on stderr at load
 ubatch-fit	src/llama-context.cpp	sched_reserve	set_reserve_cells\(0\)	1	required	the corner over all the cells
-ubatch-fit	src/llama-context.cpp	decode	init_batch\(\*balloc, ub_run	1	required	a batch over more cells runs in smaller ubatches
+ubatch-fit	src/llama-context.cpp	decode_once	init_batch\(\*balloc, ub_run	1	required	a batch over more cells runs in smaller ubatches
 ubatch-fit	src/llama-context.cpp	lm_prefix	\(width, ub_run, n_pieces\)	2	required	the layer-major boundary holds the batch's ubatch, not n_ubatch
 ubatch-fit	src/llama-ext.h	(file)	\bllama_ubatch_fit_batches\b	1	required	the counter a test or a job asserts
 ubatch-fit	tests/CMakeLists.txt	(file)	test-ubatch-fit	1	required	
@@ -844,7 +844,7 @@ vram-budget	src/llama-context.cpp	llama_context::vram_settle_final	\belastic_yie
 vram-budget	tools/server/server-context.cpp	(file)	\bllama_elastic_yield\(ctx_tgt\)	2	required	the projector's and the slots' yield: the slots' speculative state and the warm-up allocate with the cache at its floor, the final settle maps the rest
 vram-budget	src/llama-elastic.cpp	(file)	\bgive_to_reserve\(	3	required	the settle and the guard give granules until the free memory read again is at the reserve (it reads 0 past the card, the driver spills to system memory)
 dflash2-pack-load	src/llama-model-loader.cpp	(file)	new llama_file\(basalt->path\.c_str\(\)	1	required	a pack part's path (PACK#dflash2, the block drafter) opens the pack's file
-draft-tap-rows	src/llama-context.cpp	llama_context::decode	extract_layer_inputs\(res, n_tokens_prev, ubatch\)	1	required	the ubatch (positions and sequences) reaches the layer-input extraction (round L, the DFlash2 tap rows, --spec-draft-tap-rows)
+draft-tap-rows	src/llama-context.cpp	llama_context::decode_once	extract_layer_inputs\(res, n_tokens_prev, ubatch\)	1	required	the ubatch (positions and sequences) reaches the layer-input extraction (round L, the DFlash2 tap rows, --spec-draft-tap-rows)
 draft-tap-rows	src/llama-context.cpp	llama_context::extract_layer_inputs	\blayer_inp_pos_min\b	2	required	the target copies a sequence's layer-input rows from its floor only, by runs at their offsets
 draft-tap-rows	src/llama-context.h	(file)	\bset_embeddings_layer_inp_pos_min\b	1	required	the floor per sequence
 draft-tap-rows	src/llama-ext.h	(file)	\bllama_(set_embeddings_layer_inp_pos_min|embeddings_layer_inp_rows_skipped|model_n_swa_layers)\b	3	required	the API: the floor, the rows not copied and the drafter's sliding-window layers
@@ -882,8 +882,8 @@ qsa-ids	src/models/qwen4exp.cpp	build_inp_kpool	inp->pool_range = 	1	required	th
 qsa-ids	ggml/src/ggml-cuda/fattn.cu	ggml_cuda_flash_attn_ext	ggml_cuda_flash_attn_ext_rows_sliced\(	1	required	a kv_rows call with more slices than a grid dimension holds runs in runs of at most 65,535 blocks (the card smoke: a 4,096-token ubatch with 16 heads is 65,536 blocks, an invalid launch)
 qsa-ids	ggml/src/ggml-cuda/fattn.cu	ggml_cuda_flash_attn_ext_rows_sliced	\bggml_cuda_flash_attn_ext_dispatch\(	1	required	each run of slices goes through the normal kernel choice on views of Q, the mask, the lists and the output
 qsa-ids	src/models/qwen4exp.cpp	build_layer_attn	&rows_mask	1	required	the layer passes the selection's mask on to the attention
-shape-graphs	src/llama-context.cpp	llama_context::decode	mtp_chain_entry_for\(ubatch\.n_tokens, true, shape_kind\)	1	required	a DFlash drafter's decodes and a verify window run on the entry of their row count and kind (round L, LLAMA_SHAPE_GRAPHS=draft,verify)
-shape-graphs	src/llama-context.cpp	llama_context::decode	shape_graphs_report\(shape_which, false\)	1	required	the uses, printed at the 1st, 2nd, 4th ...
+shape-graphs	src/llama-context.cpp	llama_context::decode_once	mtp_chain_entry_for\(ubatch\.n_tokens, true, shape_kind\)	1	required	a DFlash drafter's decodes and a verify window run on the entry of their row count and kind (round L, LLAMA_SHAPE_GRAPHS=draft,verify)
+shape-graphs	src/llama-context.cpp	llama_context::decode_once	shape_graphs_report\(shape_which, false\)	1	required	the uses, printed at the 1st, 2nd, 4th ...
 shape-graphs	src/llama-context.cpp	(file)	LLAMA_SHAPE_GRAPHS	1	required	the switch with its ON/OFF lines
 shape-graphs	src/llama-context.cpp	llama_context::mtp_chain_entry_for	\(uint64_t\) kind << 40	1	required	the entry key carries the kind
 shape-graphs	src/llama-context.h	(file)	\bshape_graphs_(draft|verify)\b	2	required	the two switches
@@ -900,15 +900,15 @@ prompt-lend	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	if \(borrowed\)	1	required	fr
 prompt-lend	src/llama-context.cpp	llama_context::llama_context	\"LLAMA_PROMPT_LEND\"	1	required	the switch (1: the expert cache lends, host: the CPU check)
 prompt-lend	src/llama-context.cpp	llama_context::sched_reserve	\bpp_setup\(mctx\.get\(\)\)	1	required	the prompt scheduler and its buffer's line, measured over all cells after the reserve
 prompt-lend	src/llama-context.cpp	llama_context::sched_reserve	\bgraph_max_nodes\(cparams\.n_batch\)	1	required	the reserve's graph result holds a chunk of up to n_batch tokens
-prompt-lend	src/llama-context.cpp	llama_context::decode	\bpp_plan\(n_tokens_all, n_outputs_all\)	1	required	the chunk the loan holds once the memory grew for the batch; the batch split again in it
-prompt-lend	src/llama-context.cpp	llama_context::decode	pp_ub \? &pp_e	1	required	a chunk above n_ubatch runs on the prompt scheduler
-prompt-lend	src/llama-context.cpp	llama_context::decode	\bpp_end_r\b	2	required	the batch's buffers are released on every exit
+prompt-lend	src/llama-context.cpp	llama_context::decode_once	\bpp_plan\(n_tokens_all, n_outputs_all\)	1	required	the chunk the loan holds once the memory grew for the batch; the batch split again in it
+prompt-lend	src/llama-context.cpp	llama_context::decode_once	pp_ub \? &pp_e	1	required	a chunk above n_ubatch runs on the prompt scheduler
+prompt-lend	src/llama-context.cpp	llama_context::decode_once	\bpp_end_r\b	2	required	the batch's buffers are released on every exit
 prompt-lend	src/llama-context.cpp	llama_context::~llama_context	\bggml_backend_lend_buft_free\(pp_buft\)	1	required	the prompt scheduler goes before its lending type
 prompt-lend	src/llama-context.cpp	llama_context::~llama_context	\bpp_report\(true\)	1	required	the use counters at exit
 prompt-lend	src/llama-context.h	(file)	\bmtp_chain_entry\s+pp_e;	1	required	the prompt scheduler's entry
-prompt-lend	src/llama-context.cpp	llama_context::decode	\bstruct pb_line\b	1	required	a prompt batch's line: graphs built (each an allocator run), reused, host ms outside the compute calls, chunks on lent buffers
+prompt-lend	src/llama-context.cpp	llama_context::decode_once	\bstruct pb_line\b	1	required	a prompt batch's line: graphs built (each an allocator run), reused, host ms outside the compute calls, chunks on lent buffers
 prompt-lend	src/llama-context.cpp	llama_context::process_ubatch	\bn_built\+\+	1	required	a graph built and allocated, counted for the prompt batch's line
-prompt-lend	src/llama-context.cpp	llama_context::decode	!ctx\.pb_line_on \|\| n_tok <= 64	1	required	the prompt batch's line only under LLAMA_PROMPT_BATCH_LINE=1 (off by default, its ON line in the constructor)
+prompt-lend	src/llama-context.cpp	llama_context::decode_once	!ctx\.pb_line_on \|\| n_tok <= 64	1	required	the prompt batch's line only under LLAMA_PROMPT_BATCH_LINE=1 (off by default, its ON line in the constructor)
 prompt-lend	src/llama-context.cpp	llama_context::process_ubatch	\bt_compute_us \+=	1	required	the compute call's time, for the host time outside it
 ple-ahead	src/llama-context.cpp	llama_context::llama_context	\"LLAMA_PLE_AHEAD\"	1	required	the switch, ON only when the per-layer table is read from the mapping
 ple-ahead	src/llama-context.cpp	llama_context::process_ubatch	\bmodel\.prefetch_next\(\*next,	1	required	the next ubatch's table rows read in the background while this one computes (the piece order)
@@ -918,3 +918,50 @@ ple-ahead	include/llama.h	(file)	\bllama_prefetch_prompt\(	1	required	the API, d
 ple-ahead	tools/server/server-context.cpp	(file)	\bllama_prefetch_prompt\(ctx_tgt,	1	required	the server reads the next prompt batch's rows ahead before it decodes this one (the one-chunk order)
 ple-ahead	src/models/qwen4exp.cpp	(file)	\bstruct pt_end\b	1	required	the PLE input's host time by part under LLAMA_HOST_TIMING (predecessors, rows, table read, the rest)
 crash-trace	src/CMakeLists.txt	(file)	llama-crash-trace\.cpp	1	required	a crash's stack on stderr under LLAMA_CRASH_TRACE=1 (Windows; a diagnostic for card runs)
+alloc-room	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	\bggml_cuda_alloc_room\(device, bytes\);	1	required	round M: the room hook before a device allocation outside a graph (LLAMA_ELASTIC_ALLOC_ROOM), called by ggml_cuda_card_take
+alloc-room	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	\bpool_peak = std::max\(pool_peak, pool_used\)	1	required	the VMM pool's peak in use, read by llama for a prompt ubatch's pool
+alloc-room	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_graph_compute	\bstruct graph_depth_scope\b	1	required	inside a graph the hook is a no-op
+alloc-room	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_reg_get_proc_address	\"ggml_backend_cuda_set_alloc_room\"	1	required	the procs: the hook, its counter, the pool's reserve and peak
+alloc-room	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_reg_get_proc_address	\"ggml_backend_cuda_pool_reserve\"	1	required	
+alloc-room	ggml/src/ggml-cuda/common.cuh	ggml_cuda_pool	virtual bool   reserve\(size_t bytes\)	1	required	the pool's reserve, mapped and peak (defaults for the pools that do not map in steps)
+alloc-room	src/llama-context.cpp	llama_context::llama_context	\balloc_room_init\(\);	1	required	the switch: the hook set after the context's memory; the cache's first settle waits for the final one
+alloc-room	src/llama-context.cpp	llama_context::~llama_context	alloc_room\.set_room\(nullptr, nullptr\)	1	required	the hook unset at exit, its counters on stderr
+alloc-room	src/llama-context.cpp	llama_context::process_ubatch	\balloc_room_pool\(ubatch\.n_tokens\)	1	required	a prompt ubatch's pool growth mapped before its graph
+alloc-room	src/llama-context.h	(file)	^struct llama_alloc_room \{	1	required	the switch's state
+profile-range	tools/server/server-context.cpp	(file)	LLAMA_PROFILE_STEPS	2	required	round M: a profiler's capture range over chosen verify steps (nsys -c cudaProfilerApi)
+profile-range	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_reg_get_proc_address	\"ggml_backend_cuda_profiler_range\"	1	required	cudaProfilerStart and Stop for the server's range
+card-reserve	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_device_malloc	\bggml_cuda_card_take\(size, \"device allocation\"\)	1	required	round M: a device allocation is on the card (the device without its reserve); what does not fit is its out of memory
+card-reserve	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	\bggml_cuda_card_take\(reserve_size, \"CUDA pool growth\"\)	1	required	the VMM pool's growth is on the card
+card-reserve	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	\bggml_cuda_card_commit\(\(void \*\) start_ptr, reserve_size\)	1	required	a growth outside a graph is committed at once, so the next reading of the card has it
+card-reserve	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	\bggml_cuda_card_view\(free, total\)	3	required	the memory reported (the device's and the backend's get_memory, the gate's reading) is the card's less the reserve
+card-reserve	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	\bggml_cuda_nvml_memory\(	3	required	the card's memory from NVML (every process on it), where the runtime's reading is a per-process budget
+card-reserve	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	^bool ggml_cuda_card_fits\(size_t bytes, const char \* what\)	1	required	the gate
+card-reserve	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	^bool ggml_cuda_card_take\(size_t bytes, const char \* what\)	1	required	the room hook, then the gate
+card-reserve	ggml/src/ggml-cuda/ggml-cuda.cu	(file)	getenv\(\"GGML_CUDA_CARD_RESERVE_MIB\"\)	1	required	the reserve of a program that does not call llama_vram_reserve_set
+card-reserve	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_reg_get_proc_address	\"ggml_backend_cuda_set_card_reserve\"	1	required	the procs: the reserve, the growth granted inside graphs
+card-reserve	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_reg_get_proc_address	\"ggml_backend_cuda_card_in_graph\"	1	required	
+card-reserve	ggml/src/ggml-cuda/ggml-cuda-card.h	(file)	ggml_cuda_card_malloc\(P ptr, size_t size, const char \* what\)	1	required	cudaMalloc on the card, for the kernels' own buffers
+card-reserve	ggml/src/ggml-cuda/common.cuh	(file)	#include \"ggml-cuda-card\.h\"	1	required	
+card-reserve	ggml/src/ggml-cuda/common.cuh	(file)	ggml_cuda_card_malloc\(&cublas_workspaces	1	required	the cuBLAS workspace
+card-reserve	ggml/src/ggml-cuda/basalt-elastic.cu	(file)	ggml_cuda_card_fits\(bytes, \"elastic mapping\"\)	1	required	the elastic arenas' mappings
+card-reserve	ggml/src/ggml-cuda/basalt-hc.cu	(file)	\bggml_cuda_card_malloc\(	1	required	
+card-reserve	ggml/src/ggml-cuda/fusion.cu	(file)	\bggml_cuda_card_malloc\(	3	required	
+card-reserve	ggml/src/ggml-cuda/mmq-hopper-q1.cu	(file)	\bggml_cuda_card_malloc\(	2	required	
+card-reserve	ggml/src/ggml-cuda/basalt/src/prefill/mmq/mmq_host.cu	(file)	\bggml_cuda_card_malloc\(	1	required	a fork line in Basalt's file (PORTED.md)
+card-reserve	ggml/src/ggml-cuda/basalt/src/models/qwen4exp/kernels/hc_fp8_mix.cu	(file)	\bggml_cuda_card_malloc\(	1	required	a fork line in Basalt's file (PORTED.md)
+card-reserve	ggml/src/ggml-cuda/basalt/src/kernels/cuda/sampler.cu	(file)	\bggml_cuda_card_malloc\(	5	required	fork lines in Basalt's file (PORTED.md)
+card-reserve	include/llama.h	(file)	LLAMA_API void llama_vram_reserve_set\(int32_t mib\);	1	required	the API
+card-reserve	common/arg.cpp	(file)	llama_vram_reserve_set\(value\)	1	required	--vram-reserve-mib sets it while the arguments are read, so the load is on the card
+card-reserve	src/llama-context.cpp	(file)	llama_vram_reserve_set\(cparams\.vram_reserve_mib\)	1	required	an elastic context sets it
+card-reserve	src/llama-context.cpp	(file)	\"ggml_backend_cuda_card_in_graph\"	1	required	the manager reads the growth granted inside graphs
+card-reserve	src/llama.cpp	(file)	llama_vram_reserve_apply\(\);	2	required	set again at a model's load, once the backends are there
+card-reserve	src/llama-elastic.h	(file)	LLAMA_ELASTIC_MARGIN_MIB\s+= 128;	1	required	the manager keeps a margin free on the card, not the reserve
+card-reserve	src/llama-elastic.h	(file)	LLAMA_ELASTIC_PROMPT_MARGIN_MIB = 256;	1	required	more while a prompt batch runs
+card-reserve	src/llama-elastic.cpp	(file)	\+\+guard_calls < LLAMA_ELASTIC_GUARD_EVERY	1	required	the guard's reading every 8 decode calls, every prompt batch and ubatch
+prompt-lend	ggml/include/ggml-backend.h	(file)	#define GGML_BACKEND_LEND_NONE	1	required	round M: a lender with no memory wants none allocated in its place
+prompt-lend	ggml/src/ggml-backend.cpp	(file)	ptr == GGML_BACKEND_LEND_NONE	1	required	the lending buffer type fails the allocation
+prompt-lend	src/llama-context.cpp	(file)	return GGML_BACKEND_LEND_NONE;	1	required	a planned chunk whose loan fails gets no device buffer
+prompt-lend	src/llama-context.cpp	llama_context::decode	while \(ret == LLAMA_DECODE_PP_AGAIN\)	1	required	the batch runs again: in the chunks the cache lends now, then in ubatches on the context's own buffers
+prompt-lend	src/llama-context.cpp	llama_context::decode_once	return LLAMA_DECODE_PP_AGAIN;	1	required	after the batch's entries left the memory
+prompt-lend	src/llama-context.cpp	(file)	getenv\(\"LLAMA_PROMPT_LEND_TEST_REFUSE\"\)	1	required	a test's switch: the Nth chunk finds no loan, once
+prompt-lend	src/llama-moe-cache.cpp	(file)	stream_n_expert\(g\) - 128;	1	required	a loan leaves Basalt's 128 slots (plan_lend)

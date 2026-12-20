@@ -37,3 +37,4 @@ mtp-nextn	common/speculative-mtp-rule.h	speculative-mtp-rule\.h	required	include
 host-upload	ggml/src/ggml-cuda/host-upload.cu,ggml/src/ggml-cuda/host-upload.cuh	host-upload\.cuh	required	included by ggml-cuda.cu
 elastic-kv	ggml/src/ggml-cuda/basalt-elastic.cu,ggml/src/ggml-cuda/basalt-elastic.cuh	basalt-elastic\.cuh	required	included by ggml-cuda.cu
 elastic-kv	src/llama-elastic.h	llama-elastic\.h	required	included by llama-context.h, llama-kv-cache.cpp, llama-moe-cache.cpp
+card-reserve	ggml/src/ggml-cuda/ggml-cuda-card.h	ggml-cuda-card\.h	required	included by common.cuh, basalt-elastic.cu and the kernels that allocate

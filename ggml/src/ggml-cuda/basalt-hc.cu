@@ -121,7 +121,7 @@ static const uint16_t * hc_register(const ggml_tensor * w, const ggml_tensor * s
         return c.bf16;
     }
     if (c.bf16 == nullptr || c.rows != rows) {
-        CUDA_CHECK(cudaMalloc((void **) &c.bf16, (size_t) rows*sizeof(uint16_t)));
+        CUDA_CHECK(ggml_cuda_card_malloc((void **) &c.bf16, (size_t) rows*sizeof(uint16_t), "hc rows"));
     }
     c.scales_src = s->data;
     c.rows       = rows;

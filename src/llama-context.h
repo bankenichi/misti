@@ -49,6 +49,24 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+// fork (Basalt port round M, LLAMA_ELASTIC_ALLOC_ROOM=1): the fit's order, "yield first, then allocate": the CUDA
+// backend's room hook calls the elastic manager before each device allocation outside a graph, and a prompt ubatch's
+// pool growth is mapped before its graph
+struct llama_alloc_room {
+    bool               on      = false;
+    int                device  = -1;      // the CUDA device of the elastic manager
+    llama_elastic_kv * mgr     = nullptr;
+    ggml_backend_t     backend = nullptr; // the CUDA backend whose pool a prompt ubatch grows
+    bool     (*pool_reserve)(ggml_backend_t, size_t)               = nullptr;
+    void     (*pool_peak)(ggml_backend_t, size_t *, size_t *)      = nullptr;
+    void     (*set_room)(void (*)(void *, int, size_t), void *)    = nullptr;
+    uint64_t (*calls)()                                            = nullptr;
+    double   rate       = 0.0; // the most pool bytes in use per token of a prompt ubatch of 1,024 tokens or more
+    uint64_t n_reserves = 0;   // the pool grown before a graph
+    size_t   reserved   = 0;   // bytes grown so
+    void report() const;
+};
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -81,6 +99,9 @@ struct llama_context {
     bool elastic_settle();
     // the card's budget: see llama_vram_settle_final
     bool vram_settle_final(llama_context * other);
+    // fork (round M, LLAMA_ELASTIC_ALLOC_ROOM): the room hook's set-up and a prompt ubatch's pool growth before its graph
+    void alloc_room_init();
+    void alloc_room_pool(uint32_t n_tokens);
     uint64_t elastic_room_wanted(int64_t positions) const;
 
     const llama_model   & get_model()   const;
@@ -236,6 +257,7 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    int decode_once(const llama_batch_ext & batch_inp); // one run of the batch; decode() runs it again after pp_refused
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -456,6 +478,7 @@ private:
     // the run-time guard of the card's budget (llama_elastic_kv::guard): on from llama_vram_settle_final, unless
     // LLAMA_ELASTIC_GUARD=0
     bool elastic_guard_on = false;
+    llama_alloc_room alloc_room;
     // round L piece 5 (LLAMA_ELASTIC_KV_SLOTS=1): Basalt's server figures, a floor and a grow of 4,096 cells
     bool elastic_slots = false;
     // a draft context (cparams.ctx_other) whose caches joined the target's manager: they leave it when the draft goes
@@ -648,6 +671,13 @@ private:
     int64_t                    pp_batches = 0, pp_chunks = 0, pp_tokens = 0, pp_asks = 0, pp_short = 0, pp_returns = 0;
     size_t                     pp_bytes_max = 0;
     uint32_t                   pp_chunk_max = 0;
+    // round M: a planned chunk's buffers come from the loan or not at all (never a device allocation of their size
+    // beside the cache). pp_refused: the cache could not lend them; the batch's entries leave the memory and decode()
+    // runs it again (pp_again 1: in the chunks the cache lends now, Basalt's relend after a shrink; 2: in plain
+    // ubatches on the context's own buffers, which need no loan)
+    bool                       pp_refused   = false;
+    int32_t                    pp_again     = 0;
+    int64_t                    pp_agains    = 0;
     static void *              pp_lend_cb(void * user_data, size_t size);
     void *                     pp_lend_bytes(size_t size);
     uint32_t                   pp_plan(uint32_t n_tokens_all, uint32_t n_outputs_all) const;

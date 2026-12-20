@@ -12,6 +12,8 @@
 
 #include <cuda_runtime.h>
 
+#include "ggml-cuda-card.h"
+
 #include <algorithm>
 #include <vector>
 
@@ -101,6 +103,14 @@ bool ggml_cuda_elastic_map(ggml_cuda_elastic * e, size_t off, size_t bytes, bool
         return false;
     }
     const basalt::core::OnDevice on(e->device);
+    // fork (round M): on the card (ggml-cuda-card.h); what does not fit it is its out of memory, which the manager
+    // answers by shrinking (no room hook here: the caller is the one that moves the memory)
+    if (!ggml_cuda_card_fits(bytes, "elastic mapping")) {
+        if (oom != nullptr) {
+            *oom = true;
+        }
+        return false;
+    }
     bool no_memory = false;
     const unsigned long long h = basalt::core::vmm::map(e->base + off, bytes, &no_memory);
     if (h == 0) {

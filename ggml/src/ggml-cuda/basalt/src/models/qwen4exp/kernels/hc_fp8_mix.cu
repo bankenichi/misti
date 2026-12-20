@@ -29,6 +29,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "hc_fp8_mix_internal.hpp"
+#include "../../../../../ggml-cuda-card.h" // fork: device allocations are on the card
 
 #include <cstdio>
 #include <cstdlib>
@@ -830,7 +831,7 @@ char* scratch_base(bool allocate) {
     cudaGetDevice(&dev);
     std::lock_guard<std::mutex> lock(g_mu);
     char*& base = g_scratch[dev];
-    if (base == nullptr && allocate && cudaMalloc(&base, kSlots * kSlotBytes) != cudaSuccess) base = nullptr;
+    if (base == nullptr && allocate && ggml_cuda_card_malloc(&base, kSlots * kSlotBytes, "hc read scratch") != cudaSuccess /* fork: on the card */) base = nullptr;
     if (base == nullptr) {
         basalt::log::error("basalt", "hc read: no VRAM for the reads' scratch on CUDA%d", dev);
         std::abort();

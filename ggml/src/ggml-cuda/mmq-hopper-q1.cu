@@ -136,8 +136,8 @@ static DenseW get_dense_w(const void * wdata, long N, long K, int wbits, int dev
 
     DenseW     d{};
     const long nb = N * (K / 128);
-    CUDA_CHECK(cudaMalloc(&d.bits, nb * 16 * wbits));  // 4*wbits words/block, 4 B/word
-    CUDA_CHECK(cudaMalloc(&d.dw, nb * sizeof(float)));
+    CUDA_CHECK(ggml_cuda_card_malloc(&d.bits, nb * 16 * wbits, "q1 bits"));  // 4*wbits words/block, 4 B/word
+    CUDA_CHECK(ggml_cuda_card_malloc(&d.dw, nb * sizeof(float), "q1 scales"));
     if (wbits == 1) {
         repack_q1_dense<<<(unsigned) ((nb + 255) / 256), 256, 0, stream>>>((const block_q1_0 *) wdata, d.bits, d.dw,
                                                                            nb);

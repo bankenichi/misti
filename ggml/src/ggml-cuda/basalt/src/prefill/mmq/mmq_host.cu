@@ -15,6 +15,7 @@
 #include <mutex>
 #include <vector>
 #include "basalt/log.hpp"
+#include "../../../../ggml-cuda-card.h" // fork: device allocations are on the card
 
 [[noreturn]] void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg) {
     basalt::log::error("basalt", "mmq: %s: %s\n  in %s at %s:%d", msg, stmt, func, file, line);
@@ -83,7 +84,7 @@ struct CachingPool : ggml_cuda_pool {
             if (!b.used && b.size >= size) { b.used = true; *actual_size = b.size; return b.p; }
         const basalt::core::OnDevice od(device);
         void * p = nullptr;
-        CUDA_CHECK(cudaMalloc(&p, size));
+        CUDA_CHECK(ggml_cuda_card_malloc(&p, size, "prefill MMQ buffer")); // fork: on the card (ggml-cuda-card.h)
         bufs.push_back({p, size, true});
         *actual_size = size;
         return p;

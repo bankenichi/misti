@@ -3973,10 +3973,31 @@ private:
         int     cur_draft = 0;
         int64_t win_us[N_WIN] = {};
         int64_t win_n[N_WIN]  = {};
+        // LLAMA_PROFILE_STEPS=a-b[,c-d...] (fork, Basalt port round M): a profiler's capture range (nsys -c
+        // cudaProfilerApi) over the verify steps a..b, counted from 1 over the server's life (a >= 2), with this timing on
+        std::vector<std::pair<int64_t, int64_t>> prof;
+        void (*prof_range)(bool) = nullptr;
+        int64_t n_all = 0;
 
         step_timing() {
             const char * e = getenv("LLAMA_SERVER_STEP_TIMING");
             every = e ? std::max(0, atoi(e)) : 0;
+            const char * pr = getenv("LLAMA_PROFILE_STEPS");
+            if (pr != nullptr && *pr != '\0') {
+                for (const std::string & r : string_split<std::string>(pr, ',')) {
+                    long long a = 0, b = 0;
+                    if (sscanf(r.c_str(), "%lld-%lld", &a, &b) == 2 && a >= 2 && b >= a) {
+                        prof.emplace_back(a, b);
+                    }
+                }
+                ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+                prof_range = reg ? (void (*)(bool)) ggml_backend_reg_get_proc_address(reg,
+                    "ggml_backend_cuda_profiler_range") : nullptr;
+                fprintf(stderr, "server: profiler ranges (LLAMA_PROFILE_STEPS=%s): %s\n", pr,
+                    every == 0 ? "OFF (needs LLAMA_SERVER_STEP_TIMING)" : prof.empty() ? "OFF (no range a-b with a >= 2)" :
+                    prof_range == nullptr ? "OFF (no CUDA backend)" : "ON");
+                fflush(stderr);
+            }
         }
         bool on() const { return every > 0; }
         void add(part p, int64_t us) {
@@ -4000,6 +4021,15 @@ private:
             t_end = ggml_time_us();
             if (!verify) {
                 return;
+            }
+            n_all++;
+            for (const auto & r : prof) {
+                if (prof_range != nullptr && (n_all == r.first - 1 || n_all == r.second)) {
+                    prof_range(n_all != r.second);
+                    fprintf(stderr, "server: profiler range %s after verify step %lld\n", n_all != r.second ? "starts" :
+                        "stops", (long long) n_all);
+                    fflush(stderr);
+                }
             }
             for (int i = 0; i < N_PART; ++i) {
                 sum[i] += cur[i];

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <thread>
 
 // the manager's events go to stderr, as the MoE cache's statistics do: a server's log drops the library's info lines
 // below -lv 4, and a grow or a release is what round B's rows read
@@ -51,6 +52,15 @@ llama_elastic_kv::~llama_elastic_kv() {
     }
 }
 
+namespace {
+// fork (round M): the manager is moving memory; the room hook waits for the next allocation
+struct elastic_busy {
+    int & n;
+    explicit elastic_busy(int & n) : n(n) { n++; }
+    ~elastic_busy() { n--; }
+};
+} // namespace
+
 int64_t llama_elastic_kv::cells() const {
     int64_t c = max_cells;
     for (const llama_kv_cache * kv : kvs) {
@@ -63,7 +73,7 @@ int64_t llama_elastic_kv::room() const {
     size_t free  = 0;
     size_t total = 0;
     ggml_backend_dev_memory(dev, &free, &total);
-    return (int64_t) free - reserve;
+    return (int64_t) free - reserve - extra;
 }
 
 size_t llama_elastic_kv::grow_bytes(int64_t c) const {
@@ -91,6 +101,7 @@ size_t llama_elastic_kv::mapped_bytes() const {
 }
 
 bool llama_elastic_kv::adjust(int64_t positions, std::string & err) {
+    const elastic_busy moving(busy);
     if (positions <= cells()) {
         return true;
     }
@@ -113,6 +124,7 @@ uint64_t llama_elastic_kv::room_wanted(int64_t positions) const {
 }
 
 bool llama_elastic_kv::trim(int64_t positions, std::string & err) {
+    const elastic_busy moving(busy);
     // the cells in use stay whatever the caller asks (another sequence, a server slot, may hold them)
     int64_t used = 0;
     for (const llama_kv_cache * kv : kvs) {
@@ -123,6 +135,7 @@ bool llama_elastic_kv::trim(int64_t positions, std::string & err) {
 }
 
 bool llama_elastic_kv::fit(int64_t want, int64_t min_cells, std::string & e) {
+    const elastic_busy moving(busy);
     const bool segmented = cache != nullptr && cache->elastic();
     int64_t c = std::min<int64_t>(std::max<int64_t>(want, floor), max_cells);
     int64_t add = (int64_t) grow_bytes(c);
@@ -145,7 +158,7 @@ bool llama_elastic_kv::fit(int64_t want, int64_t min_cells, std::string & e) {
         auto fail_room = [&] {
             n_short++;
             e = "elastic KV: +" + llama_elastic_mib(add) + " MiB of KV would pass the VRAM it may use (" +
-                llama_elastic_mib(std::max<int64_t>(0, room)) + " MiB left above the reserve)";
+                llama_elastic_mib(std::max<int64_t>(0, room)) + " MiB left above the margin)";
             return false;
         };
         if (add <= std::max<int64_t>(0, room) && !driver_oom) {
@@ -208,7 +221,7 @@ bool llama_elastic_kv::fit(int64_t want, int64_t min_cells, std::string & e) {
                 e = "elastic KV: " + std::to_string(w) + " cells of KV (+" + llama_elastic_mib((int64_t) grow_bytes(w)) +
                     " MiB) would take the expert cache below the " + std::to_string(cfloor) + " slots the next prompt " +
                     "chunk needs (" + std::to_string(cache->elastic_live()) + " now, " +
-                    llama_elastic_mib(room) + " MiB free above the reserve)";
+                    llama_elastic_mib(room) + " MiB free above the margin)";
                 return false;
             }
             c   = best;
@@ -244,6 +257,7 @@ bool llama_elastic_kv::fit(int64_t want, int64_t min_cells, std::string & e) {
         room = this->room();
     }
     n_grows++;
+    t_mapped = std::chrono::steady_clock::now();
     peak_cells = std::max(peak_cells, cells());
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ms_moves += ms;
@@ -254,6 +268,7 @@ bool llama_elastic_kv::fit(int64_t want, int64_t min_cells, std::string & e) {
 }
 
 bool llama_elastic_kv::release(int64_t keep, std::string & e) {
+    const elastic_busy moving(busy);
     keep = std::min<int64_t>(std::max<int64_t>(keep, floor), max_cells);
     if (bytes_for(cells()) <= bytes_for(keep)) {
         return true;
@@ -285,21 +300,61 @@ bool llama_elastic_kv::release(int64_t keep, std::string & e) {
 }
 
 bool llama_elastic_kv::regrow(std::string & e) {
-    if (cache == nullptr || !cache->elastic() || cache->elastic_mapped() >= cache->elastic_full()) {
+    const elastic_busy moving(busy);
+    if (hold || cache == nullptr || !cache->elastic() || cache->elastic_mapped() >= cache->elastic_full()) {
         return true;
     }
-    const int64_t r = room();
-    if (r <= 0) {
+    if (room() <= 0) {
         return true;
     }
-    if (!cache->elastic_grow(cache->elastic_mapped() + (size_t) r, e)) {
+    if (!map_room(e)) {
         return false;
     }
     n_regrows++;
     return true;
 }
 
+// The room goes back to the cache in passes of 3/4 of what the device shows free above the reserve, the free memory
+// read again after each pass once its refill landed: what a pass takes beyond the bytes it maps (the regrow of
+// 2026-12-14 left the reserve 380 to 700 MiB short) comes out of the quarter left, never out of the reserve.
+bool llama_elastic_kv::map_room(std::string & e, bool settling) {
+    const int64_t least = std::max<int64_t>((int64_t) gran, 32ll << 20);
+    for (int pass = 0; pass < 8; ++pass) {
+#if defined(_WIN32)
+        // Basalt's cache_regrow_side on a driver that pages device memory: the free-memory reading includes mappings
+        // just made only a moment later (it waits 5 ms), and 64 MiB stay out of the regrow against that jitter
+        const int64_t cushion = 64ll << 20;
+        if (pass > 0 || mapped_recently()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+#else
+        const int64_t cushion = 0;
+#endif
+        const int64_t r      = room() - cushion;
+        const size_t  mapped = cache->elastic_mapped();
+        const bool    more   = r >= least && mapped < cache->elastic_full();
+        if (!more && !(settling && pass == 0)) {
+            break;
+        }
+        // a settle's pass is the cache's settle: its tier and its warm start fill the slots a pass backs (the first
+        // pass runs even with no room, for them); a regrow's pass refills what the slots held
+        const size_t want = mapped + (more ? (size_t) (r - r/4) : 0);
+        if (!(settling ? cache->elastic_settle(want, e) : cache->elastic_grow(want, e))) {
+            return false;
+        }
+        if (cache->elastic_mapped() <= mapped) {
+            break;
+        }
+        n_map_passes++;
+        if (drain) {
+            drain();
+        }
+    }
+    return true;
+}
+
 bool llama_elastic_kv::settle(std::string & e) {
+    const elastic_busy moving(busy);
     if (cache != nullptr && cache->elastic()) {
         const int64_t r = room();
         if (r < 0 && settled) {
@@ -309,12 +364,12 @@ bool llama_elastic_kv::settle(std::string & e) {
                 return false;
             }
             if (room() < 0) {
-                LLAMA_LOG_WARN("%s: elastic KV: %lld MiB of the %lld MiB reserve are in use after the expert cache gave what "
-                    "it can\n", __func__, (long long) (-room() >> 20), (long long) (reserve >> 20));
+                LLAMA_LOG_WARN("%s: elastic KV: %lld MiB of the %lld MiB margin are in use after the expert cache gave what "
+                    "it can\n", __func__, (long long) (-room() >> 20), (long long) ((reserve + extra) >> 20));
             }
         } else {
             const int64_t before = cache->elastic_live();
-            if (!cache->elastic_settle(cache->elastic_mapped() + (size_t) std::max<int64_t>(0, r), e)) {
+            if (!map_room(e, true)) {
                 return false;
             }
             // the slots mapped again are refilled, and what the refill allocates on the device comes out of the room
@@ -326,7 +381,7 @@ bool llama_elastic_kv::settle(std::string & e) {
                 if (!give_to_reserve(e)) {
                     return false;
                 }
-                LLAMA_ELASTIC_LOG("%s: elastic KV: after its regrow (%lld -> %lld slots) the reserve was %lld MiB short: "
+                LLAMA_ELASTIC_LOG("%s: elastic KV: after its regrow (%lld -> %lld slots) the margin was %lld MiB short: "
                     "the expert cache gave %.0f MiB back, %lld slots now\n", __func__, (long long) before,
                     (long long) grown, (long long) short_mib, (mapped - (int64_t) cache->elastic_mapped())/1048576.0,
                     (long long) cache->elastic_live());
@@ -334,13 +389,16 @@ bool llama_elastic_kv::settle(std::string & e) {
         }
     }
     settled = true;
+    hold    = false;
+    owed    = false;
     const int64_t full = max_cells;
     const int64_t c    = ceiling();
     LLAMA_ELASTIC_LOG("%s: elastic KV: %lld cells backed (floor %lld, grow step %lld, -c %lld); about %lld cells fit before "
-        "the expert cache reaches the %lld slots a prompt chunk needs (%lld at full context); reserve %lld MiB\n", __func__,
+        "the expert cache reaches the %lld slots a prompt chunk needs (%lld at full context); %lld MiB margin kept free on the "
+        "card (the device without its %lld MiB reserve)\n", __func__,
         (long long) cells(), (long long) floor, (long long) step, (long long) full, (long long) c,
         (long long) (cache != nullptr && cache->elastic() ? cache->elastic_floor() : 0), (long long) full,
-        (long long) (reserve >> 20));
+        (long long) ((reserve + extra) >> 20), (long long) (card_reserve >> 20));
     return true;
 }
 
@@ -364,12 +422,19 @@ int64_t llama_elastic_kv::cache_spare_granules() const {
     return lo;
 }
 
-bool llama_elastic_kv::give_to_reserve(std::string & e) {
+bool llama_elastic_kv::give_to_reserve(std::string & e, int64_t need) {
     const int64_t g      = (int64_t) std::max<size_t>(gran, 1);
     const int64_t cfloor = std::min<int64_t>(cache->elastic_floor(), cache->elastic_slots());
     bool drained = false;
     for (int i = 0; i < 16; ++i) {
-        const int64_t r = room();
+#if defined(_WIN32)
+        // Basalt's kv_fit_side on a driver that pages device memory: right after an unmapping the reading can still
+        // be short, it is read again 5 ms later
+        if (i > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+#endif
+        const int64_t r = room() - need;
         if (r >= 0) {
             break;
         }
@@ -398,6 +463,8 @@ bool llama_elastic_kv::give_to_reserve(std::string & e) {
 }
 
 bool llama_elastic_kv::yield(std::string & e) {
+    const elastic_busy moving(busy);
+    hold = hold_on; // round M: until the settle after the allocations this yield is for
     const int64_t n = cache_spare_granules();
     if (n <= 0) {
         return true;
@@ -421,6 +488,7 @@ bool llama_elastic_kv::yield(std::string & e) {
 }
 
 bool llama_elastic_kv::guard(bool force, std::string & e) {
+    const elastic_busy moving(busy);
     if (!settled || cache == nullptr || !cache->elastic()) {
         return true;
     }
@@ -428,6 +496,26 @@ bool llama_elastic_kv::guard(bool force, std::string & e) {
         return true;
     }
     guard_calls = 0;
+    // what the card let through inside graphs since the last check came out of the margin: the margin covers that
+    // much from now on, and falls back a step after a while without any
+    if (in_graph != nullptr) {
+        const int64_t got = (int64_t) in_graph();
+        if (got > 0) {
+            in_graph_bytes += got;
+            in_graph_most   = std::max(in_graph_most, got);
+            quiet_checks    = 0;
+            const int64_t want = std::min<int64_t>(got + (64ll << 20), 1024ll << 20);
+            if (want > reserve) {
+                LLAMA_ELASTIC_LOG("guard: %lld MiB were allocated inside graphs since the last check: the margin kept free "
+                    "on the card goes %lld -> %lld MiB\n", (long long) (got >> 20), (long long) (reserve >> 20),
+                    (long long) (want >> 20));
+                reserve = want;
+            }
+        } else if (reserve > margin_base && ++quiet_checks >= 64) {
+            quiet_checks = 0;
+            reserve = std::max(margin_base, reserve - (32ll << 20));
+        }
+    }
     const int64_t r = room();
     const int64_t g = (int64_t) std::max<size_t>(gran, 1);
     if (r < 0) {
@@ -435,9 +523,9 @@ bool llama_elastic_kv::guard(bool force, std::string & e) {
         const int64_t keep   = std::max<int64_t>(mapped - (-r + g - 1)/g*g, mapped - g*cache_spare_granules());
         if (keep >= mapped) {
             if (!guard_short) {
-                LLAMA_ELASTIC_LOG("guard: VRAM: %lld MiB free, %lld MiB below the %lld MiB reserve, and the expert cache is "
-                    "at its floor (%lld slots): nothing left to give\n", (long long) ((r + reserve) >> 20),
-                    (long long) (-r >> 20), (long long) (reserve >> 20), (long long) cache->elastic_live());
+                LLAMA_ELASTIC_LOG("guard: the card: %lld MiB free, %lld MiB below the %lld MiB margin, and the expert cache is "
+                    "at its floor (%lld slots): nothing left to give\n", (long long) ((r + reserve + extra) >> 20),
+                    (long long) (-r >> 20), (long long) ((reserve + extra) >> 20), (long long) cache->elastic_live());
                 guard_short = true;
             }
             return true;
@@ -448,25 +536,30 @@ bool llama_elastic_kv::guard(bool force, std::string & e) {
             return false;
         }
         n_guard_yields++;
+        owed = true;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         ms_moves += ms;
-        LLAMA_ELASTIC_LOG("guard: VRAM: %lld MiB free, below the %lld MiB reserve: the expert cache yields %lld -> %lld slots "
-            "(%.0f MiB), %lld MiB free now, in %.1f ms\n", (long long) ((r + reserve) >> 20), (long long) (reserve >> 20),
+        LLAMA_ELASTIC_LOG("guard: the card: %lld MiB free, below the %lld MiB margin: the expert cache yields %lld -> %lld slots "
+            "(%.0f MiB), %lld MiB free now, in %.1f ms\n", (long long) ((r + reserve + extra) >> 20), (long long) ((reserve + extra) >> 20),
             (long long) before, (long long) cache->elastic_live(), (mapped - (int64_t) cache->elastic_mapped())/1048576.0,
-            (long long) ((room() + reserve) >> 20), ms);
+            (long long) ((room() + reserve + extra) >> 20), ms);
         return true;
     }
     guard_short = false;
     // the room is back: only after the guard gave slots, and once it is past the hysteresis
-    if (n_guard_yields > n_guard_regrows && r >= (LLAMA_ELASTIC_GUARD_HYST_MIB << 20) &&
+    if (owed && !hold && r >= (LLAMA_ELASTIC_GUARD_HYST_MIB << 20) &&
         cache->elastic_mapped() < cache->elastic_full()) {
         const auto t0 = std::chrono::steady_clock::now();
         const int64_t before = cache->elastic_live();
         const int64_t mapped = (int64_t) cache->elastic_mapped();
-        if (!cache->elastic_grow((size_t) (mapped + r), e)) {
+        if (!map_room(e)) {
             return false;
         }
-        n_guard_regrows = n_guard_yields;
+        if ((int64_t) cache->elastic_mapped() <= mapped) {
+            return true; // no whole segment fits the room: still owed, tried again at the next check
+        }
+        n_guard_regrows++;
+        owed = false;
         const int64_t grown = cache->elastic_live();
         // as settle(): the slots mapped again are refilled, and what the refill allocates on the device comes out of
         // the room read before it; the cache gives that back now, not at the next check (round L review S2)
@@ -476,16 +569,46 @@ bool llama_elastic_kv::guard(bool force, std::string & e) {
             if (!give_to_reserve(e)) {
                 return false;
             }
-            snprintf(gave, sizeof(gave), ", the refill took %lld MiB of the reserve: %lld slots kept", short_mib,
+            snprintf(gave, sizeof(gave), ", the refill took %lld MiB of the margin: %lld slots kept", short_mib,
                 (long long) cache->elastic_live());
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         ms_moves += ms;
-        LLAMA_ELASTIC_LOG("guard: VRAM: %lld MiB free, %lld MiB above the %lld MiB reserve: the expert cache takes %lld -> "
-            "%lld slots (%.0f MiB) back%s, in %.1f ms\n", (long long) ((r + reserve) >> 20), (long long) (r >> 20),
-            (long long) (reserve >> 20), (long long) before, (long long) grown,
+        LLAMA_ELASTIC_LOG("guard: the card: %lld MiB free, %lld MiB above the %lld MiB margin: the expert cache takes %lld -> "
+            "%lld slots (%.0f MiB) back%s, in %.1f ms\n", (long long) ((r + reserve + extra) >> 20), (long long) (r >> 20),
+            (long long) ((reserve + extra) >> 20), (long long) before, (long long) grown,
             ((int64_t) cache->elastic_mapped() - mapped)/1048576.0, gave, ms);
     }
+    return true;
+}
+
+bool llama_elastic_kv::make_room(size_t bytes, std::string & e) {
+    if (busy > 0 || !settled || cache == nullptr || !cache->elastic()) {
+        return true;
+    }
+    const elastic_busy moving(busy);
+    n_room_calls++;
+    const int64_t r = room();
+    if (r - (int64_t) bytes >= 0) {
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t before = cache->elastic_live();
+    const int64_t mapped = (int64_t) cache->elastic_mapped();
+    if (!give_to_reserve(e, (int64_t) bytes)) {
+        return false;
+    }
+    const int64_t gave = mapped - (int64_t) cache->elastic_mapped();
+    if (gave > 0) {
+        n_room_yields++;
+        room_given += gave;
+        owed        = true;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ms_moves += ms;
+    LLAMA_ELASTIC_LOG("alloc room: a device allocation of %.0f MiB with %lld MiB of the card free: the expert cache yields %lld -> "
+        "%lld slots (%.0f MiB) first, %lld MiB free now, in %.1f ms\n", bytes/1048576.0, (long long) ((r + reserve + extra) >> 20),
+        (long long) before, (long long) cache->elastic_live(), gave/1048576.0, (long long) ((room() + reserve + extra) >> 20), ms);
     return true;
 }
 
@@ -513,8 +636,11 @@ int64_t llama_elastic_kv::ceiling() const {
 
 void llama_elastic_kv::log_stats() const {
     LLAMA_ELASTIC_LOG("llama_elastic_kv: %llu grows, %llu releases, %llu cache regrows, %llu refused, %llu yields, %llu "
-        "guard yields, %llu guard regrows, peak %lld cells, %.1f ms moving\n", (unsigned long long) n_grows,
+        "guard yields, %llu guard regrows, %llu allocation room checks (%llu yields, %.0f MiB), peak %lld cells, %.1f ms "
+        "moving; %lld MiB allocated inside graphs (the most between two checks %lld MiB), margin %lld MiB\n",
+        (unsigned long long) n_grows,
         (unsigned long long) n_releases, (unsigned long long) n_regrows, (unsigned long long) n_short,
         (unsigned long long) n_yields, (unsigned long long) n_guard_yields, (unsigned long long) n_guard_regrows,
-        (long long) peak_cells, ms_moves);
+        (unsigned long long) n_room_calls, (unsigned long long) n_room_yields, room_given/1048576.0, (long long) peak_cells,
+        ms_moves, (long long) (in_graph_bytes >> 20), (long long) (in_graph_most >> 20), (long long) ((reserve + extra) >> 20));
 }

@@ -3,6 +3,9 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include <cuda_profiler_api.h>
+#endif
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
@@ -95,6 +98,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <charconv>
 #include <cinttypes>
 #include <condition_variable>
@@ -238,6 +243,41 @@ static bool ggml_cuda_vram_trace_on() {
 static thread_local const ggml_tensor * g_cuda_vram_node   = nullptr; // the node being computed
 static thread_local size_t              g_cuda_vram_logged = 0;       // bytes the trace logged since the graph began
 
+// GGML_CUDA_VRAM_TRACE=2: also the free memory after every node of a graph, one line when it moved by 8 MiB or more
+// since the last line, with the node that ran (what takes or returns memory inside a graph that the allocation lines
+// do not explain). A memory query per node: for a trace run only.
+static bool ggml_cuda_vram_trace_nodes_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_VRAM_TRACE");
+        return e != nullptr && atoi(e) >= 2;
+    }();
+    return on;
+}
+
+static thread_local size_t g_cuda_vram_node_free = 0; // the free memory at the last node line (0: the graph's start)
+
+static bool ggml_cuda_card_memory(int device, size_t * free, size_t * total);
+
+static void ggml_cuda_vram_trace_node(int device, const ggml_tensor * ran, int i_node) {
+    size_t free_now = 0, total = 0;
+    if (!ggml_cuda_card_memory(device, &free_now, &total)) {
+        return;
+    }
+    if (g_cuda_vram_node_free == 0 || ran == nullptr) {
+        g_cuda_vram_node_free = free_now;
+        return;
+    }
+    const long long d = (long long) free_now - (long long) g_cuda_vram_node_free;
+    if (d <= -(8ll << 20) || d >= (8ll << 20)) {
+        fprintf(stderr, "vram-trace: CUDA%d node %d %s '%s' [%lld, %lld, %lld, %lld]: free %.0f -> %.0f MiB (%+.1f)\n",
+                device, i_node, ggml_op_desc(ran), ran->name, (long long) ran->ne[0], (long long) ran->ne[1],
+                (long long) ran->ne[2], (long long) ran->ne[3], g_cuda_vram_node_free / 1048576.0, free_now / 1048576.0,
+                d / 1048576.0);
+        fflush(stderr);
+        g_cuda_vram_node_free = free_now;
+    }
+}
+
 static void ggml_cuda_vram_trace_log(const char * what, int device, size_t size, size_t pool_total, size_t free_before,
                                      size_t free_after) {
     g_cuda_vram_logged += size;
@@ -311,8 +351,198 @@ struct ggml_cuda_placement_probe {
 
 static cudaError_t ggml_cuda_device_malloc_impl(void ** ptr, size_t size, int device);
 
+// fork (Basalt port round M, the fit's order; set by llama with LLAMA_ELASTIC_ALLOC_ROOM=1): "yield first, then
+// allocate". Basalt makes everything before its cache takes the rest; here allocations also come after the cache
+// settled (a scheduler's reserve at another depth, a gallocr growth, a pool's growth before a larger prompt ubatch),
+// so before each one outside a graph the hook gives the expert cache's memory back to the driver first. Inside a graph
+// nothing can move (the graph reads the cache), and only the thread that set the hook calls it (the cache is not locked)
+typedef void (*ggml_backend_cuda_alloc_room_t)(void * user, int device, size_t bytes);
+static ggml_backend_cuda_alloc_room_t g_alloc_room        = nullptr;
+static void *                         g_alloc_room_user   = nullptr;
+static std::thread::id                g_alloc_room_thread;
+static std::atomic<uint64_t>          g_alloc_room_calls{0};
+static thread_local int               g_cuda_graph_depth  = 0;
+static thread_local bool              g_alloc_room_inside = false;
+
+void ggml_cuda_alloc_room(int device, size_t bytes) {
+    if (g_alloc_room == nullptr || g_cuda_graph_depth > 0 || g_alloc_room_inside ||
+        std::this_thread::get_id() != g_alloc_room_thread) {
+        return;
+    }
+    g_alloc_room_inside = true;
+    g_alloc_room_calls++;
+    g_alloc_room(g_alloc_room_user, device, bytes);
+    g_alloc_room_inside = false;
+}
+
+static void ggml_backend_cuda_set_alloc_room(ggml_backend_cuda_alloc_room_t fn, void * user) {
+    g_alloc_room        = fn;
+    g_alloc_room_user   = user;
+    g_alloc_room_thread = std::this_thread::get_id();
+}
+
+static uint64_t ggml_backend_cuda_alloc_room_calls() {
+    return g_alloc_room_calls.load();
+}
+
+// fork (Basalt port round M): the card the backend works on (ggml-cuda-card.h). The reserve is taken off the device
+// here, below everything: the memory reported (ggml_cuda_card_memory, the device's and the backend's get_memory) is the
+// driver's own reading of the card (NVML where the runtime's is a per-process budget, see ggml_cuda_nvml_memory) less
+// the reserve, and a device allocation that does not fit what is left is the card's "out of memory".
+static std::atomic<long long> g_card_reserve{-1};                 // bytes; -1: not set (GGML_CUDA_CARD_RESERVE_MIB is read)
+static std::string            g_card_pci[GGML_CUDA_MAX_DEVICES];  // the physical device's bus id, for the driver's reading
+static std::atomic<long long> g_card_granted_ns{0};               // when an allocation was last let through
+static std::atomic<uint64_t>  g_card_in_graph{0};                 // bytes let through inside graphs since the last read
+static std::atomic<uint64_t>  g_card_refused{0};
+
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_nvml_memory(const std::string & pci_bus_id, size_t * free_bytes, size_t * total_bytes);
+#endif
+
+static size_t ggml_cuda_card_reserve() {
+    long long r = g_card_reserve.load(std::memory_order_relaxed);
+    if (r >= 0) {
+        return (size_t) r;
+    }
+    const char * e = getenv("GGML_CUDA_CARD_RESERVE_MIB");
+    if (e == nullptr) {
+        return 0;
+    }
+    r = std::max(0ll, atoll(e)) << 20;
+    g_card_reserve.store(r);
+    return (size_t) r;
+}
+
+// device < 0: every device
+static void ggml_backend_cuda_set_card_reserve(int device, size_t bytes) {
+    GGML_UNUSED(device); // one reserve a card; the devices of a process share the setting
+    g_card_reserve.store((long long) bytes);
+}
+
+// the driver's reading of the device, the reserve not yet taken off; the current device is `device`
+static bool ggml_cuda_device_memory_raw(int device, size_t * free, size_t * total) {
+    size_t f = 0, t = 0;
+    if (cudaMemGetInfo(&f, &t) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    size_t card_free = 0, card_total = 0;
+    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES && ggml_cuda_nvml_memory(g_card_pci[device], &card_free, &card_total)) {
+        f = std::min(card_free, t);
+    }
+#else
+    GGML_UNUSED(device);
+#endif
+    *free  = f;
+    *total = t;
+    return true;
+}
+
+static void ggml_cuda_card_view(size_t * free, size_t * total) {
+    const size_t r = ggml_cuda_card_reserve();
+    *total = *total > r ? *total - r : 0;
+    *free  = *free  > r ? *free  - r : 0;
+}
+
+// the card: the device without its reserve
+static bool ggml_cuda_card_memory(int device, size_t * free, size_t * total) {
+    if (!ggml_cuda_device_memory_raw(device, free, total)) {
+        return false;
+    }
+    ggml_cuda_card_view(free, total);
+    return true;
+}
+
+static long long ggml_cuda_card_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool ggml_cuda_card_fits(size_t bytes, const char * what) {
+    if (bytes == 0 || ggml_cuda_card_reserve() == 0) {
+        return true;
+    }
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    // with room to spare a reading is taken as it is; a tight one is read again a moment later: the driver counts a
+    // mapping or an unmapping just made only then (Basalt waits 5 ms around its own)
+    constexpr size_t roomy = 256ull << 20;
+    size_t free = 0, total = 0;
+    for (int pass = 0;; ++pass) {
+        if (!ggml_cuda_card_memory(device, &free, &total)) {
+            return true; // no reading to hold the allocation against
+        }
+        if (free >= bytes + roomy) {
+            break;
+        }
+        const bool recent = ggml_cuda_card_now_ns() - g_card_granted_ns.load(std::memory_order_relaxed) < 15ll*1000*1000;
+        if (pass == 0 && recent) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+        if (free >= bytes) {
+            break;
+        }
+        if (pass < 3) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+        g_card_refused++;
+        fprintf(stderr, "ggml-cuda: CUDA%d: %s of %.1f MiB does not fit the card: %.0f MiB free of its %.0f MiB (the "
+                "device without the %.0f MiB reserved)%s\n", device, what, bytes / 1048576.0, free / 1048576.0,
+                total / 1048576.0, ggml_cuda_card_reserve() / 1048576.0, g_cuda_graph_depth > 0 ? ", inside a graph" : "");
+        fflush(stderr);
+        return false;
+    }
+    g_card_granted_ns.store(ggml_cuda_card_now_ns(), std::memory_order_relaxed);
+    if (g_cuda_graph_depth > 0) {
+        g_card_in_graph += bytes;
+        if (ggml_cuda_vram_trace_on() && bytes >= (1u << 20)) {
+            fprintf(stderr, "vram-trace: CUDA%d card: %s of %.1f MiB inside a graph, %.0f MiB of the card free before it\n",
+                    device, what, bytes / 1048576.0, free / 1048576.0);
+            fflush(stderr);
+        }
+    }
+    return true;
+}
+
+bool ggml_cuda_card_take(size_t bytes, const char * what) {
+    if (bytes == 0) {
+        return true;
+    }
+    int device = 0;
+    if (cudaGetDevice(&device) == cudaSuccess) {
+        ggml_cuda_alloc_room(device, bytes); // a no-op inside a graph, on another thread than the hook's, with no hook
+    } else {
+        (void) cudaGetLastError();
+    }
+    return ggml_cuda_card_fits(bytes, what);
+}
+
+// bytes the card let through inside graphs since the last call: what a caller keeps free before a graph must cover them
+static uint64_t ggml_backend_cuda_card_in_graph() {
+    return g_card_in_graph.exchange(0);
+}
+
+// memory just mapped is written once outside a graph, so that the driver counts it now and not at its first use inside
+// a later graph: the free memory read after it is what the next allocation is held against
+static void ggml_cuda_card_commit(void * ptr, size_t bytes) {
+    if (g_cuda_graph_depth > 0 || (ggml_cuda_card_reserve() == 0 && g_alloc_room == nullptr)) {
+        return; // inside a graph its stream may be capturing, and the op that asked uses the memory at once
+    }
+    if (cudaMemset(ptr, 0, bytes) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+}
+
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
+    if (!ggml_cuda_card_take(size, "device allocation")) {
+        return cudaErrorMemoryAllocation;
+    }
     const ggml_cuda_placement_probe probe(size);
     cudaError_t err = ggml_cuda_device_malloc_impl(ptr, size, device);
     if (err == cudaSuccess) {
@@ -797,6 +1027,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     CUdeviceptr pool_addr = 0;
     size_t pool_used = 0;
     size_t pool_size = 0;
+    size_t pool_peak = 0; // fork (round M): the most in use since take_peak
     size_t max_size = CUDA_POOL_VMM_MAX_SIZE;
     size_t granularity;
 #if defined(GGML_USE_HIP)
@@ -834,6 +1065,12 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             // round up to the next multiple of the granularity
             size_t reserve_size = size - avail;
             reserve_size = granularity * ((reserve_size + granularity - 1) / granularity);
+            // fork (round M): the room hook first (a no-op inside a graph), then the card: a growth that does not fit it
+            // is the card's out of memory
+            if (!ggml_cuda_card_take(reserve_size, "CUDA pool growth")) {
+                GGML_ABORT(GGML_CUDA_NAME " pool[%d]: out of memory: a growth of %.1f MiB (pool %.1f MiB) does not fit the card\n",
+                           device, reserve_size / 1048576.0, pool_size / 1048576.0);
+            }
 
             // reserve virtual address space (if not already reserved)
             if (pool_addr == 0) {
@@ -859,11 +1096,13 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             CUmemGenericAllocationHandle handle;
             const ggml_cuda_placement_probe probe(reserve_size);
             CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
-            probe.check("CUDA pool growth", device, pool_size + reserve_size);
 
             // map at the end of the pool
             CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
             CU_CHECK(cuMemMap(start_ptr, reserve_size, 0, handle, 0));
+            // fork (round M): read after the mapping, the free memory drops there and not at cuMemCreate
+            probe.check("CUDA pool growth", device, pool_size + reserve_size);
+            ggml_cuda_card_commit((void *) start_ptr, reserve_size);
 #if defined(GGML_USE_HIP)
             mappings.push_back({start_ptr, reserve_size});
 #endif
@@ -929,6 +1168,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         void * ptr = (void *) ((CUdeviceptr)((char *)(pool_addr) + pool_used));
         *actual_size = size;
         pool_used += size;
+        pool_peak = std::max(pool_peak, pool_used); // fork (round M)
 
 #ifdef DEBUG_CUDA_MALLOC
         printf("cuda pool[%d]: allocated %llu bytes at %llx\n", device, (unsigned long long) size, ptr);
@@ -946,6 +1186,28 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
         // all deallocations must be in reverse order of the allocations
         GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
+    }
+
+    // fork (round M, LLAMA_ELASTIC_ALLOC_ROOM): the growth a graph would make, made before it (outside a graph the
+    // growth calls the room hook first): an allocation up to `bytes` in use, freed at once
+    bool reserve(size_t bytes) override {
+        if (bytes <= pool_size || bytes <= pool_used) {
+            return true;
+        }
+        size_t got = 0;
+        void * p = alloc(bytes - pool_used, &got);
+        free(p, got);
+        return true;
+    }
+
+    size_t mapped() const override {
+        return pool_size;
+    }
+
+    size_t take_peak() override {
+        const size_t p = pool_peak;
+        pool_peak = pool_used;
+        return p;
     }
 };
 #endif // defined(GGML_USE_VMM)
@@ -2327,6 +2589,20 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     // serves S1_32 only on GPUs without Turing-class MMA or with GGML_CUDA_S1_32_MMQ=0.
     if (src0->type == GGML_TYPE_S1_32) {
         compute_type = GGML_TYPE_F32;
+    }
+
+    // fork (Basalt port round M, the fit): a batched product of many small matrices whose F32 input is far larger than
+    // its weights (a depthwise convolution as im2col x kernel, [K, T, C] x [K, 1, C]) copies the whole input and the
+    // output to the compute type in the pool: 80 KiB a prompt token on Qwen4, 332 MiB at a 4,096-token ubatch, grown
+    // inside the graph where nothing can make room for it. With the F32 compute type the input and the output are used
+    // in place and only the weights are converted.
+    if ((compute_type == GGML_TYPE_F16 || compute_type == GGML_TYPE_BF16) && src1->type == GGML_TYPE_F32 &&
+            src1->ne[2]*src1->ne[3] > 1) {
+        constexpr size_t max_batched_temp = 32ull * 1024 * 1024;
+        const size_t temp = (size_t) (ggml_nelements(src1) + ggml_nelements(dst)) * 2;
+        if (temp > max_batched_temp && (size_t) ggml_nelements(src0) * sizeof(float) <= max_batched_temp) {
+            compute_type = GGML_TYPE_F32;
+        }
     }
 
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
@@ -3925,8 +4201,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             static const bool op_timing = getenv("GGML_CUDA_OP_TIMING") != nullptr;
             const bool timing = op_timing && !use_cuda_graph;
 
+            // not under a CUDA graph (a decode step's capture): a prompt's graphs, whose drops the trace cannot name
+            const bool vram_nodes = ggml_cuda_vram_trace_nodes_on() && !use_cuda_graph;
+            if (vram_nodes) {
+                g_cuda_vram_node_free = 0;
+            }
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                if (vram_nodes) { // what the node before this one did to the free memory
+                    ggml_cuda_vram_trace_node(cuda_ctx->device, i > 0 ? cgraph->nodes[i - 1] : nullptr, i - 1);
+                }
                 g_cuda_vram_node = node; // GGML_CUDA_VRAM_TRACE's name for what this node allocates
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
@@ -4284,6 +4568,11 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    // fork (round M): inside a graph the room hook is a no-op (ggml_cuda_alloc_room)
+    struct graph_depth_scope {
+        graph_depth_scope()  { g_cuda_graph_depth++; }
+        ~graph_depth_scope() { g_cuda_graph_depth--; }
+    } graph_depth;
 
     ggml_cuda_set_device(cuda_ctx->device);
 
@@ -4367,8 +4656,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     const bool vram_trace = ggml_cuda_vram_trace_on();
     if (vram_trace) {
         size_t total = 0;
-        if (cudaMemGetInfo(&vram_free_before, &total) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (!ggml_cuda_card_memory(cuda_ctx->device, &vram_free_before, &total)) {
             vram_free_before = 0;
         }
         g_cuda_vram_logged = 0;
@@ -4381,8 +4669,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     g_cuda_vram_node = nullptr;
     if (vram_trace && vram_free_before > 0) {
         size_t free_after = 0, total = 0;
-        if (cudaMemGetInfo(&free_after, &total) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (!ggml_cuda_card_memory(cuda_ctx->device, &free_after, &total)) {
+            // no reading
         } else if (free_after + (1u << 20) <= vram_free_before) {
             fprintf(stderr, "vram-trace: CUDA%d graph of %d nodes (first '%s', last '%s')%s: free %.0f -> %.0f MiB (-%.1f), "
                     "%.1f MiB of it logged above\n", cuda_ctx->device, cgraph->n_nodes,
@@ -4745,6 +5033,15 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
     ggml_cuda_set_device(device);
 
     CUDA_CHECK(cudaMemGetInfo(free, total));
+    // fork (round M): the card is the device without its reserve (ggml-cuda-card.h)
+    if (ggml_cuda_card_reserve() > 0) {
+        size_t f = 0, t = 0;
+        if (ggml_cuda_device_memory_raw(device, &f, &t)) {
+            *free  = f;
+            *total = t;
+        }
+        ggml_cuda_card_view(free, total);
+    }
 
     // virtual devices sharing one physical GPU share its memory pool; split it between them
     const int share_count = ggml_cuda_physical_device_share_count(device);
@@ -4966,6 +5263,76 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
 }
 #endif // defined(__linux__)
 
+// fork (Basalt port round M): Basalt's gpu_mem_info / nvml_device_memory (include/basalt/core/gpu_mem_info.hpp). A
+// discrete card whose driver pages device memory out to system memory (Windows) reports a per-process runtime budget
+// from cudaMemGetInfo, not the card's own free memory: it can underreport an idle card and it overreports when other
+// processes hold VRAM, so a reserve taken from it is not kept against what a desktop or a browser takes. NVML reports
+// the card's own free memory (what nvidia-smi shows): that reading, at most the total, is the device's free memory.
+// GGML_CUDA_NVML_FREE=0 keeps the runtime's reading.
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_nvml_memory(const std::string & pci_bus_id, size_t * free_bytes, size_t * total_bytes) {
+    struct nvml_api {
+        decltype(&nvmlDeviceGetHandleByPciBusId_v2) by_bus = nullptr;
+        decltype(&nvmlDeviceGetMemoryInfo)          mem    = nullptr;
+        bool                                        ready  = false;
+        std::mutex                                  mu;
+        std::unordered_map<std::string, nvmlDevice_t> handles;
+    };
+    static nvml_api api;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char * env = getenv("GGML_CUDA_NVML_FREE");
+        if (env != nullptr && atoi(env) == 0) {
+            return;
+        }
+        // NVML is installed by the driver; its NVSMI directory is not added to PATH on Windows
+        HMODULE lib = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (lib == nullptr) {
+            const DWORD size = GetEnvironmentVariableW(L"ProgramW6432", nullptr, 0);
+            if (size > 0) {
+                std::wstring path(size, L'\0');
+                const DWORD length = GetEnvironmentVariableW(L"ProgramW6432", &path[0], size);
+                if (length > 0 && length < size) {
+                    path.resize(length);
+                    path += L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+                    lib = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                }
+            }
+        }
+        if (lib == nullptr) {
+            return;
+        }
+        const auto init = reinterpret_cast<decltype(&nvmlInit_v2)>(GetProcAddress(lib, "nvmlInit_v2"));
+        api.by_bus = reinterpret_cast<decltype(&nvmlDeviceGetHandleByPciBusId_v2)>(GetProcAddress(lib, "nvmlDeviceGetHandleByPciBusId_v2"));
+        api.mem    = reinterpret_cast<decltype(&nvmlDeviceGetMemoryInfo)>(GetProcAddress(lib, "nvmlDeviceGetMemoryInfo"));
+        api.ready  = init != nullptr && api.by_bus != nullptr && api.mem != nullptr && init() == NVML_SUCCESS;
+    });
+    if (!api.ready || pci_bus_id.empty()) {
+        return false;
+    }
+    nvmlDevice_t handle = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(api.mu);
+        auto it = api.handles.find(pci_bus_id);
+        if (it == api.handles.end()) {
+            nvmlDevice_t h = nullptr;
+            if (api.by_bus(pci_bus_id.c_str(), &h) != NVML_SUCCESS) {
+                h = nullptr;
+            }
+            it = api.handles.emplace(pci_bus_id, h).first;
+        }
+        handle = it->second;
+    }
+    nvmlMemory_t m = {};
+    if (handle == nullptr || api.mem(handle, &m) != NVML_SUCCESS || m.total == 0) {
+        return false;
+    }
+    *free_bytes  = (size_t) m.free;
+    *total_bytes = (size_t) m.total;
+    return true;
+}
+#endif
+
 static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     ggml_cuda_set_device(ctx->device);
@@ -4977,6 +5344,21 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
         *total = 0;
         return;
     }
+
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    {
+        size_t card_free = 0, card_total = 0;
+        if (ggml_cuda_nvml_memory(ctx->pci_bus_id, &card_free, &card_total)) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true)) {
+                fprintf(stderr, "ggml-cuda: CUDA%d free memory from NVML (the card's own, every process counted): %.0f MiB; "
+                        "the runtime's per-process reading: %.0f MiB\n", ctx->device, card_free / 1048576.0, *free / 1048576.0);
+                fflush(stderr);
+            }
+            *free = std::min(card_free, *total);
+        }
+    }
+#endif
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/17368
 #if defined(__linux__) && !defined(GGML_USE_HIP)
@@ -4999,6 +5381,20 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
         }
     }
 #endif // defined(__linux__) && !defined(GGML_USE_HIP)
+
+    // fork (round M): the card is the device without its reserve (ggml-cuda-card.h): what is reserved is in neither
+    // the total nor the free memory, so nothing above the backend sizes against it
+    if (const size_t reserve = ggml_cuda_card_reserve(); reserve > 0) {
+        static std::atomic<bool> said_card{false};
+        const size_t device_free = *free, device_total = *total;
+        ggml_cuda_card_view(free, total);
+        if (!said_card.exchange(true)) {
+            fprintf(stderr, "ggml-cuda: CUDA%d is a %.0f MiB card with %.0f MiB free: the %.0f MiB device (%.0f MiB free) "
+                    "without the %.0f MiB reserved\n", ctx->device, *total / 1048576.0, *free / 1048576.0,
+                    device_total / 1048576.0, device_free / 1048576.0, reserve / 1048576.0);
+            fflush(stderr);
+        }
+    }
 
     // virtual devices sharing one physical GPU share its memory pool; split it between them
     const int share_count = ggml_cuda_physical_device_share_count(ctx->device);
@@ -5803,6 +6199,39 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// fork (Basalt port round M, LLAMA_ELASTIC_ALLOC_ROOM): the pool of the backend's main stream grows to `bytes` before a
+// graph, the room hook first (ggml_cuda_alloc_room); false when the pool does not map in steps (no VMM)
+static bool ggml_backend_cuda_pool_reserve(ggml_backend_t backend, size_t bytes) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    const int s = ctx->curr_stream_no;
+    ctx->curr_stream_no = 0;
+    const bool ok = ctx->pool(ctx->device).reserve(bytes);
+    ctx->curr_stream_no = s;
+    return ok;
+}
+
+// the main stream pool's bytes mapped and the most in use since the last call (the peak restarts at the use now)
+static void ggml_backend_cuda_pool_peak(ggml_backend_t backend, size_t * peak, size_t * mapped) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_pool * pool = ctx->pools[ctx->device][0].get();
+    *peak   = pool != nullptr ? pool->take_peak() : 0;
+    *mapped = pool != nullptr ? pool->mapped()    : 0;
+}
+
+// fork (round M): a profiler's capture range (nsys -c cudaProfilerApi), set by the server around chosen decode steps
+static void ggml_backend_cuda_profiler_range(bool start) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (start) {
+        CUDA_CHECK(cudaProfilerStart());
+    } else {
+        CUDA_CHECK(cudaProfilerStop());
+    }
+#else
+    GGML_UNUSED(start);
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -5851,6 +6280,29 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     // fork: a buffer over device memory it does not own (round L piece 3, the prompt on lent buffers)
     if (strcmp(name, "ggml_backend_buffer_from_device_ptr") == 0) {
         return (void *)ggml_backend_cuda_buffer_from_device_ptr;
+    }
+    // fork: the fit's order (round M, LLAMA_ELASTIC_ALLOC_ROOM): the room hook before device allocations, the pool's
+    // growth before a graph, and the profiler's capture range
+    if (strcmp(name, "ggml_backend_cuda_set_alloc_room") == 0) {
+        return (void *)ggml_backend_cuda_set_alloc_room;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_card_reserve") == 0) {
+        return (void *)ggml_backend_cuda_set_card_reserve;
+    }
+    if (strcmp(name, "ggml_backend_cuda_card_in_graph") == 0) {
+        return (void *)ggml_backend_cuda_card_in_graph;
+    }
+    if (strcmp(name, "ggml_backend_cuda_alloc_room_calls") == 0) {
+        return (void *)ggml_backend_cuda_alloc_room_calls;
+    }
+    if (strcmp(name, "ggml_backend_cuda_pool_reserve") == 0) {
+        return (void *)ggml_backend_cuda_pool_reserve;
+    }
+    if (strcmp(name, "ggml_backend_cuda_pool_peak") == 0) {
+        return (void *)ggml_backend_cuda_pool_peak;
+    }
+    if (strcmp(name, "ggml_backend_cuda_profiler_range") == 0) {
+        return (void *)ggml_backend_cuda_profiler_range;
     }
     // fork: the scheduler's small host inputs of a split in one launch (host-upload.cuh)
     if (strcmp(name, "ggml_backend_host_upload_batch") == 0) {
@@ -5912,6 +6364,12 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
                 char pci_bus_id[32] = {};
                 CUDA_CHECK(cudaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), physical_id));
                 dev_ctx->pci_bus_id = pci_bus_id;
+                if (i < GGML_CUDA_MAX_DEVICES) {
+                    g_card_pci[i] = pci_bus_id; // fork (round M): the physical device's, for the card's reading
+                    for (char & c : g_card_pci[i]) {
+                        c = std::tolower(c);
+                    }
+                }
                 if (virtual_devices) {
                     // make the pci bus id unique for virtual devices
                     dev_ctx->pci_bus_id += "-v" + std::to_string(i);

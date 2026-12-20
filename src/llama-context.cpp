@@ -791,7 +791,17 @@ llama_context::llama_context(
                 auto mgr = std::make_shared<llama_elastic_kv>();
                 mgr->kvs     = ereq->caches;
                 mgr->floor   = ereq->floor;
-                mgr->reserve = (int64_t) cparams.vram_reserve_mib << 20;
+                // round M: the reserve is the backend's (the card is the device without it); the manager keeps a margin
+                // free on that card
+                llama_vram_reserve_set(cparams.vram_reserve_mib);
+                mgr->card_reserve = (int64_t) cparams.vram_reserve_mib << 20;
+                if (const char * e = getenv("LLAMA_ELASTIC_MARGIN_MIB"); e != nullptr && atoll(e) >= 0) {
+                    mgr->margin_base = atoll(e) << 20;
+                }
+                mgr->reserve = mgr->margin_base;
+                if (const char * e = getenv("LLAMA_ELASTIC_PROMPT_MARGIN_MIB"); e != nullptr && atoll(e) >= 0) {
+                    mgr->prompt_extra = atoll(e) << 20;
+                }
                 // LLAMA_ELASTIC_KV_STEP (cells) is for tests as well; the default is Basalt's
                 if (elastic_slots) {
                     mgr->step = LLAMA_ELASTIC_KV_GROW_SLOTS;
@@ -802,6 +812,8 @@ llama_context::llama_context(
                 llama_kv_arena * ar0 = mgr->kvs[0]->get_elastic();
                 ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(ar0->arrays[0].buf.get());
                 mgr->dev = ggml_backend_buft_get_device(buft);
+                mgr->in_graph = (uint64_t (*)()) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(mgr->dev),
+                    "ggml_backend_cuda_card_in_graph");
                 llama_elastic_api::get(buft, &mgr->gran);
                 mgr->max_cells = INT64_MAX;
                 for (llama_kv_cache * kv : mgr->kvs) {
@@ -984,7 +996,12 @@ llama_context::llama_context(
                 const int64_t g = (int64_t) std::max<size_t>(elastic_kv->gran, 1);
                 const int64_t unbacked = (int64_t) elastic_kv->bytes_for(elastic_kv->max_cells) - (int64_t) elastic_kv->mapped_bytes();
                 if (unbacked > 0) {
-                    elastic_front = (size_t) ((unbacked + std::max<int64_t>(elastic_kv->reserve, 0) + g - 1)/g*g);
+                    // round M: and what the cache gives besides the KV, in granules as well: the margin and a prompt's,
+                    // the pools and graphs allocated after the settle (1 GiB), and what other programs may take of the
+                    // card (as much as the reserve again). Past the front a cut takes a whole segment of about 1 GiB
+                    const int64_t besides = std::max<int64_t>(elastic_kv->reserve, 0) + elastic_kv->prompt_extra +
+                        (1024ll << 20) + std::max<int64_t>(elastic_kv->card_reserve, 0);
+                    elastic_front = (size_t) ((unbacked + besides + g - 1)/g*g);
                 }
             }
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share,
@@ -1025,10 +1042,17 @@ llama_context::llama_context(
         sched_reserve();
 
         // round B: after the compute buffers, the expert cache takes the VRAM above the reserve (its warm start follows)
+        // round M (LLAMA_ELASTIC_ALLOC_ROOM=1): Basalt's order, the cache takes the room last: at the caller's final
+        // settle (llama_vram_settle_final, which the server calls after its load's last allocation), not here
         if (elastic_kv) {
-            std::string err;
-            if (!elastic_kv->settle(err)) {
-                throw std::runtime_error(err);
+            alloc_room_init();
+            if (alloc_room.on) {
+                elastic_kv->hold = true;
+            } else {
+                std::string err;
+                if (!elastic_kv->settle(err)) {
+                    throw std::runtime_error(err);
+                }
             }
         }
 
@@ -1156,6 +1180,11 @@ llama_context::~llama_context() {
             peer->kvs.erase(std::remove(peer->kvs.begin(), peer->kvs.end(), kv), peer->kvs.end());
             kv->set_elastic_mgr(nullptr);
         }
+    }
+    if (alloc_room.on && alloc_room.set_room != nullptr) {
+        alloc_room.set_room(nullptr, nullptr);
+        alloc_room.report();
+        alloc_room.on = false;
     }
     if (elastic_kv) {
         elastic_kv->log_stats();
@@ -2783,6 +2812,16 @@ void * llama_context::pp_lend_bytes(size_t size) {
     }
     if (p != nullptr) {
         pp_held = true;
+    } else if (pp_batch && !pp_lend_host) {
+        // round M: a planned chunk has no buffers but the loan's (a device allocation of their size would stand beside
+        // the cache, on a card the cache has filled): the allocation fails and decode() runs the batch again
+        pp_short++;
+        pp_refused = true;
+        fprintf(stderr, "llama_context: prompt on lent buffers: the cache could not lend %.1f MiB to a chunk of the "
+            "batch (it lends %.1f MiB now): nothing is allocated in their place, the batch runs again\n",
+            size / 1048576.0, moe_cache ? moe_cache->pp_lendable() / 1048576.0 : 0.0);
+        fflush(stderr);
+        return GGML_BACKEND_LEND_NONE;
     } else if (pp_short++ == 0) {
         fprintf(stderr, "llama_context: prompt on lent buffers: the cache could not lend %.1f MiB, the buffers are "
             "allocated (the first such request; counted at exit)\n", size / 1048576.0);
@@ -2959,11 +2998,11 @@ void llama_context::pp_report(bool at_exit) const {
         moe_cache->pp_stats(lends, grown, ended, refilled);
     }
     fprintf(stderr, "llama_context: prompt on lent buffers: %lld chunks (%lld tokens, the largest %u) in %lld batches, "
-        "%lld prompts' loans returned; %lld buffer requests, the largest %.1f MiB, %lld not lent; the cache: %zu lends, "
-        "%zu grown in a batch, %zu loans ended, %zu experts refilled%s\n",
+        "%lld prompts' loans returned; %lld buffer requests, the largest %.1f MiB, %lld not lent, %lld batches run "
+        "again; the cache: %zu lends, %zu grown in a batch, %zu loans ended, %zu experts refilled%s\n",
         (long long) pp_chunks, (long long) pp_tokens, pp_chunk_max, (long long) pp_batches, (long long) pp_returns,
-        (long long) pp_asks, pp_bytes_max / 1048576.0, (long long) pp_short, lends, grown, ended, refilled,
-        at_exit ? " (at exit)" : "");
+        (long long) pp_asks, pp_bytes_max / 1048576.0, (long long) pp_short, (long long) pp_agains, lends, grown, ended,
+        refilled, at_exit ? " (at exit)" : "");
     fflush(stderr);
 }
 
@@ -3527,9 +3566,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const int64_t t_cs2 = chain_stats ? ggml_time_us() : 0;
     const int64_t t_hs  = host_on ? ggml_time_us() : 0; // after the inputs
 
+    // fork (round M, LLAMA_ELASTIC_ALLOC_ROOM): the CUDA pool a prompt ubatch grows inside its graph is mapped before
+    // it, out of the room the expert cache gives first (the most pool per token of the ubatches before)
+    const bool room_pool = alloc_room.on && alloc_room.pool_reserve != nullptr && ubatch.n_tokens >= 1024;
+    if (room_pool) {
+        alloc_room_pool(ubatch.n_tokens);
+    }
+
     const int64_t t_gc0  = ggml_time_us();
     const auto    status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     t_compute_us += ggml_time_us() - t_gc0;
+
+    if (room_pool) {
+        size_t peak = 0, mapped = 0;
+        alloc_room.pool_peak(alloc_room.backend, &peak, &mapped);
+        alloc_room.rate = std::max(alloc_room.rate, (double) peak/ubatch.n_tokens);
+    }
 
     if (host_on) {
         const int64_t t_hc = ggml_time_us();
@@ -4049,7 +4101,43 @@ ggml_tensor * llama_context::lm_check_boundary(int64_t width, int64_t rows, int6
     return t;
 }
 
+// round M: decode_once's code for a batch whose planned chunk the cache could not lend (its entries left the memory)
+static const int LLAMA_DECODE_PP_AGAIN = -1000;
+
+// round M: a prompt batch whose chunk found no loan runs again instead of failing: once in the chunks the cache lends
+// now (it gave slots to the KV or to the card's margin since the plan, or a later chunk asked for more than the first;
+// Basalt plans the loan again after every shrink, relend), then in plain ubatches on the context's own buffers, which
+// need no loan. The rows of the next-token double buffer go where the first run put them
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    const int64_t      gen0  = nextn_gen;
+    float * const      cur0  = nextn_cur;
+    float * const      prev0 = nextn_prev;
+    const void * const seen0 = nextn_buf_seen;
+    const bool         ev0[2] = { nextn_ev_set[0], nextn_ev_set[1] };
+
+    pp_again = 0;
+    int ret = decode_once(batch_inp);
+    while (ret == LLAMA_DECODE_PP_AGAIN) {
+        pp_again++;
+        pp_agains++;
+        nextn_gen       = gen0;
+        nextn_cur       = cur0;
+        nextn_prev      = prev0;
+        nextn_buf_seen  = seen0;
+        nextn_ev_set[0] = ev0[0];
+        nextn_ev_set[1] = ev0[1];
+        n_queued_tokens -= std::min<int64_t>(n_queued_tokens, (int64_t) batch_inp.tokens.size());
+        std::fprintf(stderr, "llama_context: prompt on lent buffers: the batch of %zu tokens runs again (%s)\n",
+            batch_inp.tokens.size(), pp_again == 1 ? "in the chunks the cache lends now" :
+                                                     "in ubatches on the context's own buffers");
+        std::fflush(stderr);
+        ret = decode_once(batch_inp);
+    }
+    pp_again = 0;
+    return ret;
+}
+
+int llama_context::decode_once(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -4062,6 +4150,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // the card's budget at run time (llama_elastic_kv::guard): a prompt batch reads the free memory first, decode
     // steps every LLAMA_ELASTIC_GUARD_EVERY calls
+    if (elastic_kv) {
+        // round M: a prompt's margin, and at the first decode step after the prompt the cache takes it back (Basalt's
+        // cache_regrow_side after a release: an event, not the guard's hysteresis)
+        const int64_t extra = batch_inp.tokens.size() > 16 ? elastic_kv->prompt_extra : 0;
+        const bool    back  = extra == 0 && elastic_kv->extra > 0;
+        elastic_kv->extra = extra;
+        if (back && elastic_guard_on && moe_cache && moe_cache->elastic()) {
+            std::string err;
+            const int64_t before = moe_cache->elastic_live();
+            if (!elastic_kv->regrow(err)) {
+                LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+            } else if (moe_cache->elastic_live() != before) {
+                std::fprintf(stderr, "regrow: after the prompt the expert cache takes %lld -> %lld slots back\n",
+                    (long long) before, (long long) moe_cache->elastic_live());
+                std::fflush(stderr);
+            }
+        }
+    }
     if (elastic_guard_on && elastic_kv) {
         std::string err;
         if (!elastic_kv->guard(batch_inp.tokens.size() > 16, err)) {
@@ -4247,9 +4353,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // fork (round L piece 3, LLAMA_PROMPT_LEND): a prompt batch above n_ubatch runs in chunks on lent buffers (pp_plan,
     // after the memory grew for the batch); any other batch first returns the loan of the prompt before, whose refill
     // runs behind it. pp_r releases a batch's buffers on every exit
-    pp_batch = false;
+    pp_batch   = false;
+    pp_refused = false;
     bool pp_try = pp_lend_on && pp_e.sched && n_tokens_all > cparams.n_ubatch && ub_run == cparams.n_ubatch &&
-                  cparams.mtp_chain_n == 0 && !(output_all && balloc->has_spans());
+                  cparams.mtp_chain_n == 0 && !(output_all && balloc->has_spans()) && pp_again < 2;
     if (!pp_try) {
         pp_return();
     }
@@ -4303,6 +4410,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // round L piece 3: the chunk the loan holds now that the memory grew for the batch; the batch split again in it
         if (pp_try) {
             pp_try = false;
+            // round M: the pool the chunk's graphs use is mapped before the cache lends: the room for it comes from
+            // the cache's first slots, and a cut cannot reach into the slots a batch holds
+            if (alloc_room.on && alloc_room.pool_reserve != nullptr) {
+                if (const uint32_t most = pp_plan(n_tokens_all, n_outputs_all); most > ub_run) {
+                    alloc_room_pool(most); // the plan after it is this chunk or a smaller one
+                }
+            }
             const uint32_t chunk = pp_plan(n_tokens_all, n_outputs_all);
             if (chunk > ub_run) {
                 ub_run   = chunk;
@@ -4412,6 +4526,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return ret;
     }
     const int32_t lm_last_group = lm_used ? lm_cur.il_begin/lm_group : 0;
+    int32_t guard_ubatches = 0;
+    // round M: the first position of each sequence in a batch on lent buffers (what leaves the memory when a chunk
+    // finds no loan and the batch runs again)
+    std::vector<llama_pos> pp_pos0(pp_batch ? LLAMA_MAX_SEQ : 0, std::numeric_limits<llama_pos>::max());
 
     do {
         if (lm_used) {
@@ -4427,6 +4545,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         const auto & ubatch = mctx->get_ubatch();
+
+        if (!pp_pos0.empty()) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                llama_pos & p0 = pp_pos0[ubatch.seq_id[i][0]];
+                p0 = std::min(p0, ubatch.pos[i]);
+            }
+        }
+
+        // round M: the card's budget is read again before every prompt ubatch after the batch's first (the batch's own
+        // read is at the top of decode): what another process took while the graph before ran is given back before
+        // the next one, not a whole batch later
+        if (elastic_guard_on && elastic_kv && !lm_used && ubatch.n_tokens > 16 && guard_ubatches++ > 0) {
+            std::string err;
+            if (!elastic_kv->guard(true, err)) {
+                LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+            }
+        }
 
         // count the outputs in this ubatch
         {
@@ -4488,7 +4623,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         shape_e.swap();
         const int32_t shape_r0 = n_reused;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        // round M, a test's switch (LLAMA_PROMPT_LEND_TEST_REFUSE=N): the Nth chunk on lent buffers finds no loan, once,
+        // so a job reads the batch run again without another process taking the card's memory at the right moment
+        static const int64_t pp_test_at = [] {
+            const char * e = getenv("LLAMA_PROMPT_LEND_TEST_REFUSE");
+            return e ? (int64_t) atoll(e) : (int64_t) 0;
+        }();
+        const bool pp_test = pp_ub && pp_test_at > 0 && pp_agains == 0 && pp_chunks + 1 == pp_test_at;
+        if (pp_test) {
+            pp_refused = true;
+            status     = GGML_STATUS_ALLOC_FAILED;
+            fprintf(stderr, "llama_context: prompt on lent buffers: LLAMA_PROMPT_LEND_TEST_REFUSE: chunk %lld (%u tokens) "
+                "is given no loan\n", (long long) pp_test_at, ubatch.n_tokens);
+            fflush(stderr);
+        }
+        const auto * res = pp_test ? nullptr :
+            process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
         if (pp_ub && res != nullptr) {
             pp_chunks++;
             pp_tokens   += ubatch.n_tokens;
@@ -4554,6 +4704,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
             }
 
+            // round M: a chunk the cache could not lend: the whole batch leaves the memory and decode() runs it again
+            const bool again = pp_refused && status == GGML_STATUS_ALLOC_FAILED && !pp_pos0.empty();
+            for (int s = 0; again && s < LLAMA_MAX_SEQ; ++s) {
+                pos_min[s] = std::min(pos_min[s], pp_pos0[s]);
+            }
+
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
                 if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
                     continue;
@@ -4562,6 +4718,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
                 memory->seq_rm(s, pos_min[s], -1);
+            }
+
+            if (again) {
+                return LLAMA_DECODE_PP_AGAIN;
             }
 
             switch (status) {
@@ -7150,6 +7310,110 @@ bool llama_context::elastic_settle() {
     return true;
 }
 
+// fork (Basalt port round M, LLAMA_ELASTIC_ALLOC_ROOM=1): the fit's order. The CUDA backend calls the elastic
+// manager before each device allocation outside a graph (a scheduler's reserve, a gallocr growth, the pool's growth
+// below), so the expert cache gives the memory first; from the server's yield to the final settle the cache maps
+// nothing back (llama_elastic_kv::hold)
+static void llama_alloc_room_cb(void * user, int device, size_t bytes) {
+    auto * st = (llama_alloc_room *) user;
+    if (st == nullptr || st->mgr == nullptr || (st->device >= 0 && device != st->device)) {
+        return;
+    }
+    std::string err;
+    if (!st->mgr->make_room(bytes, err)) {
+        LLAMA_LOG_WARN("alloc room: %s\n", err.c_str());
+    }
+}
+
+void llama_alloc_room::report() const {
+    std::fprintf(stderr, "alloc room (LLAMA_ELASTIC_ALLOC_ROOM): %llu device allocations checked by the CUDA backend, the "
+        "pool grown %llu times before a prompt graph (%.0f MiB), %.1f KiB of pool a prompt token\n",
+        (unsigned long long) (calls != nullptr ? calls() : 0), (unsigned long long) n_reserves, reserved/1048576.0,
+        rate/1024.0);
+    std::fflush(stderr);
+}
+
+void llama_context::alloc_room_init() {
+    const char * env = getenv("LLAMA_ELASTIC_ALLOC_ROOM");
+    const bool want = env != nullptr && atoi(env) != 0;
+    if (!elastic_kv || elastic_kv->dev == nullptr) {
+        return;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(elastic_kv->dev);
+    alloc_room.set_room     = (decltype(alloc_room.set_room))     ggml_backend_reg_get_proc_address(reg,
+        "ggml_backend_cuda_set_alloc_room");
+    alloc_room.calls        = (decltype(alloc_room.calls))        ggml_backend_reg_get_proc_address(reg,
+        "ggml_backend_cuda_alloc_room_calls");
+    alloc_room.pool_reserve = (decltype(alloc_room.pool_reserve)) ggml_backend_reg_get_proc_address(reg,
+        "ggml_backend_cuda_pool_reserve");
+    alloc_room.pool_peak    = (decltype(alloc_room.pool_peak))    ggml_backend_reg_get_proc_address(reg,
+        "ggml_backend_cuda_pool_peak");
+    for (auto & b : backends) {
+        if (ggml_backend_get_device(b.get()) == elastic_kv->dev) {
+            alloc_room.backend = b.get();
+        }
+    }
+    const bool can = alloc_room.set_room != nullptr && alloc_room.pool_reserve != nullptr && alloc_room.pool_peak != nullptr
+        && alloc_room.backend != nullptr;
+    alloc_room.on = want && can;
+    if (alloc_room.on) {
+        alloc_room.mgr    = elastic_kv.get();
+        alloc_room.device = -1;
+        std::sscanf(ggml_backend_dev_name(elastic_kv->dev), "CUDA%d", &alloc_room.device);
+        elastic_kv->hold_on = true;
+        alloc_room.set_room(llama_alloc_room_cb, &alloc_room);
+    }
+    std::fprintf(stderr, "llama_context: the fit's order (LLAMA_ELASTIC_ALLOC_ROOM): %s\n", alloc_room.on
+        ? "ON (the expert cache takes its room at the final settle, after the load's last allocation; after it, yield "
+          "first, then allocate: before each device allocation outside a graph the cache gives the room, and a prompt "
+          "ubatch's pool growth is mapped before its graph; from a yield to the next settle it maps nothing back)"
+        : want ? "OFF (the backend has no room hook)" : "OFF");
+    std::fflush(stderr);
+}
+
+void llama_context::alloc_room_pool(uint32_t n_tokens) {
+    size_t peak = 0, mapped = 0;
+    alloc_room.pool_peak(alloc_room.backend, &peak, &mapped);
+    // an eighth above the most measured; before the first prompt ubatch a figure from Qwen4 (17 KiB a token measured)
+    const double rate = alloc_room.rate > 0.0 ? alloc_room.rate*1.125 : 56.0*1024.0;
+    const size_t want = (size_t) (rate*n_tokens);
+    if (want <= mapped) {
+        return;
+    }
+    alloc_room.pool_reserve(alloc_room.backend, want);
+    size_t now = 0;
+    alloc_room.pool_peak(alloc_room.backend, &peak, &now); // the reserve's own use is not a graph's peak
+    if (now > mapped) {
+        alloc_room.n_reserves++;
+        alloc_room.reserved += now - mapped;
+        std::fprintf(stderr, "alloc room: the CUDA pool grows %.0f -> %.0f MiB before a prompt ubatch of %u tokens (%.1f "
+            "KiB a token)\n", mapped/1048576.0, now/1048576.0, n_tokens, alloc_room.rate/1024.0);
+    }
+}
+
+// fork (round M): the card. The reserve is the backend's: it takes it off each device (ggml-cuda-card.h), so the total
+// and the free memory everything here reads are the card's, and no allocation can use what is reserved
+static std::atomic<int32_t> g_vram_reserve_mib{-1};
+
+void llama_vram_reserve_apply() {
+    const int32_t mib = g_vram_reserve_mib.load();
+    if (mib < 0) {
+        return;
+    }
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        auto set = (void (*)(int, size_t)) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i),
+            "ggml_backend_cuda_set_card_reserve");
+        if (set != nullptr) {
+            set(-1, (size_t) mib << 20);
+        }
+    }
+}
+
+void llama_vram_reserve_set(int32_t mib) {
+    g_vram_reserve_mib.store(std::max<int32_t>(mib, 0));
+    llama_vram_reserve_apply();
+}
+
 bool llama_context::vram_settle_final(llama_context * other) {
     // Basalt's order: everything allocates before the expert cache takes the rest. The cache gives its VRAM down to its
     // floor first (a no-op when the caller yielded before its last allocations); then what the switches set since the
@@ -7174,19 +7438,21 @@ bool llama_context::vram_settle_final(llama_context * other) {
         elastic_guard_on = e == nullptr || atoi(e) != 0;
     }
     const char * guard = !elastic_kv ? "" : elastic_guard_on
-        ? "; the guard is ON (before every prompt batch and every 64 decode calls, below the reserve the expert cache gives "
-          "slots back)"
+        ? "; the guard is ON (before every prompt batch, after every prompt ubatch and every 8 decode calls: below the "
+          "margin the expert cache gives slots back)"
         : "; the guard is OFF (LLAMA_ELASTIC_GUARD=0)";
-    if ((int64_t) free < reserve) {
-        LLAMA_LOG_ERROR("%s: %lld MiB of VRAM free with everything loaded on %s: %lld MiB BELOW the %lld MiB reserve%s\n",
-            __func__, (long long) (free >> 20), ggml_backend_dev_name(dev), (long long) ((reserve - (int64_t) free) >> 20),
-            (long long) (reserve >> 20), guard);
+    // round M: `free` and `total` are the card's (the device without the reserve)
+    if (free == 0) {
+        LLAMA_LOG_ERROR("%s: the card is full with everything loaded on %s (a %lld MiB card: the device without its %lld "
+            "MiB reserve)%s\n", __func__, ggml_backend_dev_name(dev), (long long) (total >> 20), (long long) (reserve >> 20),
+            guard);
         return false;
     }
     // stderr, as the elastic manager's lines: a server's log drops the library's info lines below -lv 4
-    std::fprintf(stderr, "%s: %lld MiB of VRAM free with everything loaded on %s (reserve %lld MiB, %lld MiB card)%s\n",
-        __func__, (long long) (free >> 20), ggml_backend_dev_name(dev), (long long) (reserve >> 20),
-        (long long) (total >> 20), guard);
+    std::fprintf(stderr, "%s: %lld MiB of the card free with everything loaded on %s (a %lld MiB card: the device without "
+        "its %lld MiB reserve; margin %lld MiB)%s\n", __func__, (long long) (free >> 20), ggml_backend_dev_name(dev),
+        (long long) (total >> 20), (long long) (reserve >> 20), (long long) (elastic_kv ? elastic_kv->reserve >> 20 : 0),
+        guard);
     std::fflush(stderr);
     return ok;
 }
