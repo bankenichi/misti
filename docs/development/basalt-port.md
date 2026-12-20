@@ -3232,6 +3232,26 @@ transposed view into the cell's row, as the generic store does from `[window | x
 views against the generic columns (a row of 26 columns, 40, 17 and 33 tokens). `gdnprompt` still needs the same
 replay form for the GDN chain (its matcher and the GDN op's replay inputs); not done in this round.
 
+**Any speculative type forces the replay graph, MTP too.** `common_params_speculative::need_n_rs_seq()` returns the
+draft length for the MTP, DFlash2 and the other draft types, so a server with any of them has `n_rs_seq > 0` and
+`rs_replay`. Hence the stack arms of j1250 (build `3fc4df482`, before the commit above) show `pleprompt ON` and no
+uses line with the DFlash2 drafter and with MTP alike, while the run without a speculative type counted 4 uses.
+
+**`gdnreplay` (opt-in `GGML_CUDA_BASALT_ON=gdnreplay`) takes the GDN chain in the replay form.** `basalt-gdn.cu`'s
+matcher accepts, with the switch, the CONCAT along dim 1 of the gathered window `[C, 3]` and x `[C, T]`, the CONT
+conv input, SSM_CONV and the q/k norms on it, and GATED_DELTA_NET with the replay inputs (not keep: a chunk of more
+than `n_rs_seq + 1` tokens). At the GDN node the kept tokens are replayed into the state by ggml-cuda's own
+replay-only launch (`ggml_cuda_gated_delta_net_replay_state`, the launch the op makes before its new tokens), the
+result goes into Basalt's state layout, and at `out` Basalt's `gdn_recurrence` runs the chunk from the window
+(transposed into its `[C][3]` history), the closing norm and the gate, and the final state is stored. Everything that
+feeds the drafter stays on ggml-cuda's nodes: the CONCAT, the conv input, the conv, the q/k norms (whose outputs
+the pending k store reads), the conv-window store and the pending k/v/g/b stores. So the replay rows are the generic
+nodes' rows; the GDN output and the final state are Basalt's arithmetic, as with `gdnprompt`. The conv runs twice
+(the generic one for the stores, Basalt's inside `gdn_recurrence`), so of the chain's rows the GDN op, the output
+norm and the gate move and SSM_CONV, the CONT and the q/k norms stay. `test-backend-ops -o GDN_PROMPT` has 7
+replay-form cases (8 pending tokens, 2 replayed; the output holds the stores too); 36/36 OK on the CPU (the CPU
+against itself: the graph and the CPU's replay); not run on the card in this round.
+
 What Basalt does differently at the graph level, from its source (`prefill/`): the GDN layers run as one chain on
 its prompt kernels (`prefill/gdn.cpp` calls them for every chunk: there is no graph form to miss); the routed
 experts' weighting, their sum and the shared expert (with its sigmoid gate) are one `moe_combine` kernel, or are
