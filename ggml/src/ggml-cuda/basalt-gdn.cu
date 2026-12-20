@@ -17,6 +17,11 @@ bool ggml_cuda_basalt_gdn_take(ggml_backend_cuda_context &, const ggml_tensor *)
 #include "graph.cuh"
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "gated_delta_net.cuh" // fork (round M, gdnreplay): ggml_cuda_gated_delta_net_replay_state
+#include "cpy.cuh"              // fork (round M, gdnreplaycut): the generic kernels on the stored tokens
+#include "norm.cuh"
+#include "scale.cuh"
+#include "ssm-conv.cuh"
+#include "unary.cuh"
 
 #include <cmath>
 #include <cstring>
@@ -53,6 +58,12 @@ struct chain {
     // nodes from cat to the q/k norms and every store but the state's stay on ggml-cuda's ops
     bool replay = false;
     const ggml_tensor * cont = nullptr;
+    // fork (round M, gdnreplaycut): the generic conv input, conv + SiLU and k norm on the first n_c tokens only (the
+    // pending stores read the first min(T, n_pend)); the q norm not at all. Node positions decide the fusions as
+    // ggml_cuda_try_fuse makes them (SSM_CONV + SILU, RMS_NORM + SCALE when adjacent)
+    int i_conv = -1, i_silu = -1, i_kn = -1, i_ks = -1;
+    bool cut = false;
+    int64_t n_c = 0;
 };
 
 // the chain being run in this evaluation: recorded at its CONCAT, done at its `out`
@@ -171,6 +182,7 @@ bool match(const ggml_cgraph * g, int i, chain & m, bool replay_ok) {
                 }
                 m.conv = n;
                 m.conv_w = w;
+                m.i_conv = j;
                 break;
             }
             case GGML_OP_CPY: {
@@ -205,6 +217,7 @@ bool match(const ggml_cgraph * g, int i, chain & m, bool replay_ok) {
                         return false;
                     }
                     m.silu = n;
+                    m.i_silu = j;
                 }
                 break;
             }
@@ -220,6 +233,7 @@ bool match(const ggml_cgraph * g, int i, chain & m, bool replay_ok) {
                         m.qn = n;
                     } else if (offs_of(s) == (size_t) (kHK*kS)*fs && !m.kn) {
                         m.kn = n;
+                        m.i_kn = j;
                     } else {
                         return false;
                     }
@@ -245,6 +259,9 @@ bool match(const ggml_cgraph * g, int i, chain & m, bool replay_ok) {
                     return false;
                 }
                 (q ? m.qs : m.ks) = n;
+                if (k) {
+                    m.i_ks = j;
+                }
                 break;
             }
             case GGML_OP_GATED_DELTA_NET: {
@@ -507,6 +524,40 @@ void transpose(const float * base, const int32_t * ids, int64_t row_stride, floa
     CUDA_CHECK(cudaGetLastError());
 }
 
+// fork (round M, gdnreplaycut): outside the chain's own nodes and the GDN, the conv input, the conv, SiLU and the q/k
+// norms are read only by CPYs of the conv's (v) or the k norm's rows within the first n_c tokens (the pending stores)
+bool prefix_readers_only(const ggml_cgraph * g, const chain & m, int64_t n_c) {
+    const ggml_tensor * mid[] = { m.cont, m.conv, m.silu, m.qn, m.qs, m.kn, m.ks };
+    for (int j = m.i_cat + 1; j < g->n_nodes; ++j) {
+        const ggml_tensor * n = g->nodes[j];
+        if (n == m.gdn || ggml_cuda_is_view_or_noop(n) || std::find(std::begin(mid), std::end(mid), n) != std::end(mid)) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = n->src[s];
+            if (src == nullptr) {
+                continue;
+            }
+            const ggml_tensor * b = base_of(src);
+            if (std::find(std::begin(mid), std::end(mid), b) == std::end(mid)) {
+                continue;
+            }
+            if (n->op != GGML_OP_CPY || s != 0 || (b != m.silu && b != m.ks)) {
+                return false;
+            }
+            size_t end = offs_of(src) + sizeof(float);
+            for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+                end += (size_t) (src->ne[d] - 1)*src->nb[d];
+            }
+            const size_t tok = b == m.silu ? b->nb[1] : b->nb[2];
+            if (end > (size_t) n_c*tok) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // Basalt's state, [key][value head][value] in FP32, in the GDN node's own rows for its state (ggml's [head][value][key]
 // would go there): written at the GDN from the state the graph gathered, read and written by the call at `out`
 float * basalt_state(const chain & m) {
@@ -567,6 +618,17 @@ bool ggml_cuda_basalt_gdn_begin(ggml_backend_cuda_context & ctx, const ggml_cgra
     if ((m.conv_store && m.conv_store->src[1]->data == nullptr) || (m.state_store && m.state_store->src[1]->data == nullptr) ||
             !intact(cgraph, m)) {
         return false;
+    }
+    if (m.replay && ggml_cuda_basalt_sw_on(cc, GGML_CUDA_BASALT_SW_GDNREPLAYCUT)) {
+        // the pending stores read the first min(T, n_pend) tokens; at least 33, so that SSM_CONV takes the same
+        // long-token kernel as on all T
+        const int64_t n_st = std::min<int64_t>(m.T, ggml_get_op_params_i32(m.gdn, 1));
+        const int64_t n_c  = std::min<int64_t>(m.T, std::max<int64_t>(n_st, 33));
+        if (n_c < m.T && m.i_conv >= 0 && m.i_silu >= 0 && m.i_kn >= 0 && m.i_ks >= 0 &&
+                prefix_readers_only(cgraph, m, n_c)) {
+            m.cut = true;
+            m.n_c = n_c;
+        }
     }
     p.active = true;
     p.state_ready = false;
@@ -649,6 +711,70 @@ bool ggml_cuda_basalt_gdn_take(ggml_backend_cuda_context & ctx, const ggml_tenso
         p.active = false;
         p.state_ready = false;
         return true;
+    }
+    if (m.replay && m.cut) {
+        // fork (round M, gdnreplaycut): ggml-cuda's own kernels and fusions on the first n_c tokens (the tensors cut
+        // along tokens; the rows they write are the full run's first rows bit for bit), the q norm not at all
+        const int64_t n_c = m.n_c;
+        ggml_tensor xin = *m.cont; // the conv input, [3 + n_c, C] contiguous at the start of its own buffer
+        xin.ne[0] = (kTaps - 1) + n_c;
+        xin.nb[1] = (size_t) xin.ne[0]*sizeof(float);
+        xin.nb[2] = xin.nb[1]*(size_t) xin.ne[1];
+        xin.nb[3] = xin.nb[2];
+        if (node == m.cont) {
+            ggml_tensor src = *m.cont->src[0];
+            src.ne[0] = xin.ne[0];
+            ggml_cuda_cpy(ctx, &src, &xin);
+            return true;
+        }
+        const bool fuse_conv = m.i_silu == m.i_conv + 1;
+        ggml_tensor conv = *m.conv;
+        conv.ne[1] = n_c;
+        conv.src[0] = &xin;
+        ggml_tensor silu = *m.silu;
+        silu.ne[1] = n_c;
+        silu.src[0] = &conv;
+        if (node == m.conv) {
+            if (fuse_conv) {
+                ggml_cuda_op_ssm_conv(ctx, &conv, nullptr, &silu);
+            } else {
+                ggml_cuda_op_ssm_conv(ctx, &conv);
+            }
+            ggml_cuda_basalt_sw_use(GGML_CUDA_BASALT_SW_GDNREPLAYCUT, m.T - n_c);
+            return true;
+        }
+        if (node == m.silu) {
+            if (!fuse_conv) {
+                ggml_cuda_op_silu(ctx, &silu);
+            }
+            return true;
+        }
+        if (node == m.qn || node == m.qs) {
+            return true; // read by the GDN only
+        }
+        const bool fuse_k = m.i_ks == m.i_kn + 1;
+        ggml_tensor kin = *m.kn->src[0];
+        kin.ne[2] = n_c;
+        ggml_tensor kn = *m.kn;
+        kn.ne[2] = n_c;
+        kn.src[0] = &kin;
+        ggml_tensor ks = *m.ks;
+        ks.ne[2] = n_c;
+        ks.src[0] = &kn;
+        if (node == m.kn) {
+            if (fuse_k) {
+                ggml_cuda_op_rms_norm_scale_fused(ctx, &kn, &ks);
+            } else {
+                ggml_cuda_op_rms_norm(ctx, &kn);
+            }
+            return true;
+        }
+        if (node == m.ks) {
+            if (!fuse_k) {
+                ggml_cuda_op_scale(ctx, &ks);
+            }
+            return true;
+        }
     }
     if (m.replay) {
         // the replay graph: only the state store, the closing norm and the gate are this chain's

@@ -101,6 +101,10 @@ static const basalt_sw_def k_basalt_sw[GGML_CUDA_BASALT_SW_COUNT] = {
                    "forces (rs_replay): the kept tokens replayed into the state by ggml-cuda's replay kernel, then the "
                    "recurrence, the closing norm and the gate on Basalt's gdn_recurrence (basalt-gdn.cu); the conv, "
                    "the q/k norms and every store (conv window, pending inputs) stay on the generic nodes", "tokens" },
+    { "gdnreplaycut", "with gdnreplay: the generic conv input, conv + SiLU and k norm of the replay graph's GDN chain run "
+                      "on the tokens the pending stores read only (at least 33, the same kernels and fusions), the q "
+                      "norm not at all, where nothing else reads them (Basalt's gdn_recurrence computes its own conv); "
+                      "uses count the tokens not computed", "tokens" },
 };
 
 static std::atomic<uint64_t> g_basalt_sw_uses[GGML_CUDA_BASALT_SW_COUNT];
