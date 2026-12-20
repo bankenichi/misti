@@ -898,6 +898,12 @@ llama_context::llama_context(
                 if (const char * e = getenv("LLAMA_ELASTIC_DECODE_SLACK_MIB"); e != nullptr && atoll(e) >= 0) {
                     mgr->decode_slack = atoll(e) << 20;
                 }
+                if (const char * e = getenv("LLAMA_ELASTIC_SLICE_WHOLE"); e != nullptr) {
+                    mgr->slice_whole = atoi(e) != 0;
+                    std::fprintf(stderr, "llama_context: LLAMA_ELASTIC_SLICE_WHOLE: %s\n", mgr->slice_whole ? "ON (a segment "
+                        "longer than a slice goes whole on a decode call)" : "OFF (a segment longer than a slice waits for "
+                        "the idle guard: no decode call maps more than a slice)");
+                }
                 std::fprintf(stderr, "llama_context: decode-call guard (LLAMA_ELASTIC_DECODE_SLICES): %s\n", mgr->decode_slices ?
                     format("ON (after a prompt the cache takes its room back in slices of at most %lld MiB, one a "
                         "decode call; below the margin one cut with %lld MiB to spare, read again at the next call)",
@@ -4474,6 +4480,7 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
             // the whole of it here (312 ms on this call in the 512k job's fit_stack arm)
             elastic_kv->regrow_due    = true;
             elastic_kv->regrow_prompt = true;
+            elastic_kv->regrow_idle   = false;
             elastic_kv->regrow_live0  = -1;
             elastic_kv->regrow_n      = 0;
             elastic_kv->regrow_ms     = 0.0;
@@ -7959,7 +7966,7 @@ void llama_context::elastic_idle() {
     const uint64_t y0 = m.n_guard_yields;
     const uint64_t r0 = m.n_guard_regrows;
     const int64_t  l0 = moe_cache && moe_cache->elastic() ? moe_cache->elastic_live() : 0;
-    if ((m.regrow_due || back) && moe_cache && moe_cache->elastic()) {
+    if ((m.regrow_due || back || m.regrow_idle) && moe_cache && moe_cache->elastic()) {
         if (!m.regrow(err)) {
             LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
         } else if (moe_cache->elastic_live() != l0) {
@@ -7969,6 +7976,7 @@ void llama_context::elastic_idle() {
             m.n_idle_regrows++;
         }
         m.regrow_due   = false;
+        m.regrow_idle  = false;
         m.regrow_live0 = -1;
         m.regrow_n     = 0;
         m.regrow_ms    = 0.0;

@@ -1136,3 +1136,4 @@ card-refusal-retry	src/llama-elastic.h	(file)	LLAMA_ELASTIC_ROOM_FORCE\s+= \(siz
 decode-guard	src/llama-context.cpp	llama_context::decode_once	elastic_kv->log_totals\(\)	1	required	the decode-call, idle and graph guards' totals every 1024 decode calls (and after every prompt batch)
 hybrid-apply-timing	src/llama-memory-hybrid-idx.cpp	llama_memory_hybrid_idx_context::apply	apply \(LLAMA_HOST_TIMING\): %lld ubatches of up to 16 tokens	1	required	a decode-sized ubatch's apply in parts (attention KV, recurrent, indexer KV, grid, k-pool layout, k-pool state)
 hybrid-apply-timing	src/llama-context.cpp	llama_context::process_ubatch	llama_hybrid_apply_timing = host_t\.on	1	required	process_ubatch marks the apply of a decode-sized ubatch for the split
+decode-guard	src/llama-elastic.cpp	llama_elastic_kv::decode_guard	pass > slice_bytes && !slice_whole	1	required	LLAMA_ELASTIC_SLICE_WHOLE=0: a segment longer than a slice waits for the idle guard

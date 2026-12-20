@@ -297,6 +297,10 @@ struct llama_elastic_kv {
     int64_t slice_bytes   = 32ll << 20; // LLAMA_ELASTIC_REGROW_SLICE_MIB
     int64_t decode_slack  = 32ll << 20; // LLAMA_ELASTIC_DECODE_SLACK_MIB
     bool    regrow_due    = false;      // after a prompt: the cache takes its room back, a slice a decode call
+    // LLAMA_ELASTIC_SLICE_WHOLE (on unless =0): a segment longer than a slice (the arena's head segments) goes whole on
+    // a decode call; =0 leaves it to the idle guard (regrow_idle), so no decode call maps more than a slice
+    bool    slice_whole   = true;
+    bool    regrow_idle   = false;
     bool    regrow_prompt = false;      // the slices are a prompt's regrow (else the guard's, owed)
     bool    recheck       = false;      // the next decode call reads the card (after a cut or a slice)
     int64_t regrow_live0  = -1;         // the cache's slots when the slices began

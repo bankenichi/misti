@@ -722,6 +722,11 @@ bool llama_elastic_kv::decode_guard(std::string & e) {
     if (!cache->elastic_grow((size_t) (mapped + std::min(pass, slice_bytes)), e)) {
         return false;
     }
+    if ((int64_t) cache->elastic_mapped() <= mapped && pass > slice_bytes && !slice_whole) {
+        regrow_idle = true; // LLAMA_ELASTIC_SLICE_WHOLE=0: the idle guard maps it
+        finish();
+        return true;
+    }
     if ((int64_t) cache->elastic_mapped() <= mapped && pass > slice_bytes) {
         // the next segment is longer than a slice (the arena's head segments): it goes whole, as a regrow's pass did
         if (!cache->elastic_grow((size_t) (mapped + pass), e)) {
