@@ -722,6 +722,11 @@ bool llama_elastic_kv::decode_guard(std::string & e) {
     if (!cache->elastic_grow((size_t) (mapped + std::min(pass, slice_bytes)), e)) {
         return false;
     }
+    if ((int64_t) cache->elastic_mapped() <= mapped && pass > slice_bytes && !slice_whole) {
+        regrow_idle = true; // LLAMA_ELASTIC_SLICE_WHOLE=0: the idle guard maps it
+        finish();
+        return true;
+    }
     if ((int64_t) cache->elastic_mapped() <= mapped && pass > slice_bytes) {
         // the next segment is longer than a slice (the arena's head segments): it goes whole, as a regrow's pass did
         if (!cache->elastic_grow((size_t) (mapped + pass), e)) {
@@ -920,6 +925,10 @@ void llama_elastic_kv::log_stats() const {
         (unsigned long long) n_yields, (unsigned long long) n_guard_yields, (unsigned long long) n_guard_regrows,
         (unsigned long long) n_room_calls, (unsigned long long) n_room_yields, room_given/1048576.0, (long long) peak_cells,
         ms_moves, (long long) (in_graph_bytes >> 20), (long long) (in_graph_most >> 20), (long long) ((reserve + extra) >> 20));
+    log_totals();
+}
+
+void llama_elastic_kv::log_totals() const {
     if (decode_slices) {
         LLAMA_ELASTIC_LOG("llama_elastic_kv: decode calls (LLAMA_ELASTIC_DECODE_SLICES): %llu slices taken back (%.0f MiB, "
             "the longest %.1f ms), %llu one-cut yields (the longest %.1f ms)\n", (unsigned long long) n_slices,

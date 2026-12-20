@@ -898,11 +898,18 @@ llama_context::llama_context(
                 if (const char * e = getenv("LLAMA_ELASTIC_DECODE_SLACK_MIB"); e != nullptr && atoll(e) >= 0) {
                     mgr->decode_slack = atoll(e) << 20;
                 }
-                LLAMA_LOG_INFO("llama_context: decode-call guard (LLAMA_ELASTIC_DECODE_SLICES): %s\n", mgr->decode_slices ?
+                if (const char * e = getenv("LLAMA_ELASTIC_SLICE_WHOLE"); e != nullptr) {
+                    mgr->slice_whole = atoi(e) != 0;
+                    std::fprintf(stderr, "llama_context: LLAMA_ELASTIC_SLICE_WHOLE: %s\n", mgr->slice_whole ? "ON (a segment "
+                        "longer than a slice goes whole on a decode call)" : "OFF (a segment longer than a slice waits for "
+                        "the idle guard: no decode call maps more than a slice)");
+                }
+                std::fprintf(stderr, "llama_context: decode-call guard (LLAMA_ELASTIC_DECODE_SLICES): %s\n", mgr->decode_slices ?
                     format("ON (after a prompt the cache takes its room back in slices of at most %lld MiB, one a "
                         "decode call; below the margin one cut with %lld MiB to spare, read again at the next call)",
                         (long long) (mgr->slice_bytes >> 20), (long long) (mgr->decode_slack >> 20)).c_str() :
                     "OFF (the whole regrow on the first decode call after a prompt)");
+                std::fflush(stderr);
                 // LLAMA_ELASTIC_KV_STEP (cells) is for tests as well; the default is Basalt's
                 if (elastic_slots) {
                     mgr->step = LLAMA_ELASTIC_KV_GROW_SLOTS;
@@ -3632,7 +3639,11 @@ void llama_context::set_adapter_cvec_seq(llama_seq_id seq_id, bool enabled) {
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     // layer-major prompt order: a replayed piece's memory state was put back by replay_seek
     const int64_t t_ap0 = host_t.on ? ggml_time_us() : 0; // fork (round M): the apply's time, LLAMA_HOST_TIMING
-    if (mctx && !lm_cur.replay && !mctx->apply()) {
+    extern thread_local bool llama_hybrid_apply_timing;   // fork (round M): a hybrid-indexer memory's apply in parts
+    llama_hybrid_apply_timing = host_t.on && ubatch.n_tokens <= LLAMA_DECODE_KV_GRID_TOKENS;
+    const bool apply_ok = !mctx || lm_cur.replay || mctx->apply();
+    llama_hybrid_apply_timing = false;
+    if (!apply_ok) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
@@ -4428,6 +4439,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (!elastic_kv->guard(true, err)) {
             LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
         }
+        // round M: the totals as they go (a harness that ends the server with TerminateProcess never sees the exit's)
+        elastic_kv->log_totals();
+        alloc_room.graph_report();
     }
     pp_again   = 0;
     pp_off_tok = 0;
@@ -4466,6 +4480,7 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
             // the whole of it here (312 ms on this call in the 512k job's fit_stack arm)
             elastic_kv->regrow_due    = true;
             elastic_kv->regrow_prompt = true;
+            elastic_kv->regrow_idle   = false;
             elastic_kv->regrow_live0  = -1;
             elastic_kv->regrow_n      = 0;
             elastic_kv->regrow_ms     = 0.0;
@@ -4486,6 +4501,10 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
         const bool ok = batch_inp.tokens.size() > 16 ? elastic_kv->guard(true, err) : elastic_kv->decode_guard(err);
         if (!ok) {
             LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+        }
+        if (batch_inp.tokens.size() <= 16 && (++elastic_kv->n_report & 1023) == 0) {
+            elastic_kv->log_totals(); // every 1024 decode calls
+            alloc_room.graph_report();
         }
     }
     if (host_t.on && elastic_kv && batch_inp.tokens.size() <= LLAMA_DECODE_KV_GRID_TOKENS) {
@@ -7947,7 +7966,7 @@ void llama_context::elastic_idle() {
     const uint64_t y0 = m.n_guard_yields;
     const uint64_t r0 = m.n_guard_regrows;
     const int64_t  l0 = moe_cache && moe_cache->elastic() ? moe_cache->elastic_live() : 0;
-    if ((m.regrow_due || back) && moe_cache && moe_cache->elastic()) {
+    if ((m.regrow_due || back || m.regrow_idle) && moe_cache && moe_cache->elastic()) {
         if (!m.regrow(err)) {
             LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
         } else if (moe_cache->elastic_live() != l0) {
@@ -7957,6 +7976,7 @@ void llama_context::elastic_idle() {
             m.n_idle_regrows++;
         }
         m.regrow_due   = false;
+        m.regrow_idle  = false;
         m.regrow_live0 = -1;
         m.regrow_n     = 0;
         m.regrow_ms    = 0.0;

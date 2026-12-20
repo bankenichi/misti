@@ -297,6 +297,10 @@ struct llama_elastic_kv {
     int64_t slice_bytes   = 32ll << 20; // LLAMA_ELASTIC_REGROW_SLICE_MIB
     int64_t decode_slack  = 32ll << 20; // LLAMA_ELASTIC_DECODE_SLACK_MIB
     bool    regrow_due    = false;      // after a prompt: the cache takes its room back, a slice a decode call
+    // LLAMA_ELASTIC_SLICE_WHOLE (on unless =0): a segment longer than a slice (the arena's head segments) goes whole on
+    // a decode call; =0 leaves it to the idle guard (regrow_idle), so no decode call maps more than a slice
+    bool    slice_whole   = true;
+    bool    regrow_idle   = false;
     bool    regrow_prompt = false;      // the slices are a prompt's regrow (else the guard's, owed)
     bool    recheck       = false;      // the next decode call reads the card (after a cut or a slice)
     int64_t regrow_live0  = -1;         // the cache's slots when the slices began
@@ -313,6 +317,10 @@ struct llama_elastic_kv {
     // hysteresis)
     bool guard_regrow(int64_t r, std::string & err);
     void log_stats() const;
+    // the decode-call guard's and the idle guard's totals (log_stats at exit; llama_context after every prompt batch and
+    // every 1024 decode calls)
+    void log_totals() const;
+    uint64_t n_report = 0;
     // Basalt's start line (log_elastic_kv_ceiling): the cells the KV can reach before the cache meets its floor
     int64_t ceiling() const;
     // Basalt's kv_cache_spare_granules: the granules the cache can give before its floor

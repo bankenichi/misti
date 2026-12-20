@@ -661,12 +661,39 @@ bool llama_memory_hybrid_idx_context::next() {
     return llama_memory_hybrid_context::next();
 }
 
+// fork (round M, decode speed): llama_context::process_ubatch sets it around the apply of a decode-sized ubatch when
+// LLAMA_HOST_TIMING is on
+thread_local bool llama_hybrid_apply_timing = false;
+
 bool llama_memory_hybrid_idx_context::apply() {
-    bool res = llama_memory_hybrid_context::apply();
+    // fork (round M, decode speed): with LLAMA_HOST_TIMING, a decode-sized ubatch's apply in its parts on stderr every
+    // 1024 calls (the 512k job's stack: 0.38 to 0.45 ms a verify ubatch, against 0.02 ms for a plain KV cache)
+    struct ht_acc { int64_t n = 0, us[6] = {0, 0, 0, 0, 0, 0}; };
+    static ht_acc ht;
+    const bool ht_this = llama_hybrid_apply_timing; // set by llama_context::process_ubatch
+    int64_t ht_t = ht_this ? ggml_time_us() : 0;
+    const auto ht_lap = [&](int k) {
+        if (ht_this) {
+            const int64_t t = ggml_time_us();
+            ht.us[k] += t - ht_t;
+            ht_t = t;
+        }
+    };
+
+    bool res;
+    if (ht_this) {
+        res = const_cast<llama_kv_cache_context *>(get_attn())->apply();
+        ht_lap(0);
+        res = const_cast<llama_memory_recurrent_context *>(get_recr())->apply() && res;
+        ht_lap(1);
+    } else {
+        res = llama_memory_hybrid_context::apply();
+    }
 
     if (ctx_idx) {
         res = res & ctx_idx->apply();
     }
+    ht_lap(2);
 
     // fork (round M, LLAMA_DECODE_KV_GRID): the indexer cache tracks the attention cache cell for cell, so a ubatch on
     // the grid pads both to one length: each caps the grid at its own backed cells, which differ under the elastic KV
@@ -682,15 +709,27 @@ bool llama_memory_hybrid_idx_context::apply() {
             ki->grid_recap(std::min(ca, ci));
         }
     }
+    ht_lap(3);
 
     // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
     if (res && kpool_track()) {
         mem->kpool_layout_update();
+        ht_lap(4);
         if (!kpool_st) {
             kpool_st = std::make_unique<kpool_state>();
         }
         kpool_build_state(get_ubatch());
         i_kpool  = i_cur;
+        ht_lap(5);
+    }
+
+    if (ht_this && ++ht.n % 1024 == 0) {
+        const double n = (double) ht.n;
+        fprintf(stderr, "llama_memory_hybrid_idx: apply (LLAMA_HOST_TIMING): %lld ubatches of up to 16 tokens; ms each: "
+            "attention KV %.3f, recurrent %.3f, indexer KV %.3f, grid %.3f, k-pool layout %.3f, k-pool state %.3f\n",
+            (long long) ht.n, ht.us[0] / n / 1e3, ht.us[1] / n / 1e3, ht.us[2] / n / 1e3, ht.us[3] / n / 1e3,
+            ht.us[4] / n / 1e3, ht.us[5] / n / 1e3);
+        fflush(stderr);
     }
 
     return res;
