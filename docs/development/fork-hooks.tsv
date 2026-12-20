@@ -881,6 +881,7 @@ gdnreplay	ggml/src/ggml-cuda/basalt-gdn.cu	(file)	ggml_cuda_gated_delta_net_repl
 gdnreplay	ggml/src/ggml-cuda/basalt-gdn.cu	(file)	case GGML_OP_CONT:	1	required	the matcher's replay-form conv input (cont(transpose([window | x])))
 gdnreplay	ggml/src/ggml-cuda/gated_delta_net.cu	(file)	bool ggml_cuda_gated_delta_net_replay_state\(	1	required	the replay-only launch of the op's replay path, exported for gdnreplay
 gdnreplay	ggml/src/ggml-cuda/gated_delta_net.cuh	(file)	bool ggml_cuda_gated_delta_net_replay_state\(	1	required	its declaration
+gdnreplay	tests/test-backend-ops.cpp	(file)	new test_gdn_prompt\(gate, 32, n, false, 8\)	1	required	the replay form's cases (GDN_PROMPT, n_pend=8): the card against the CPU
 draft-ctx-rows	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_get_rows	ggml_compute_forward_get_rows_i8\(	1	required	the CPU gather of I8 rows (a draft head's context rows read from the target's int8 head)
 draft-ctx-rows	ggml/src/ggml-cuda/getrows.cu	ggml_cuda_get_rows_switch_src0_type	\(const int8_t \*\) src0_d	1	required	the CUDA gather of I8 rows
 draft-ctx-rows	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_GET_ROWS	GGML_TYPE_I8	1	required	CUDA takes the I8 gather (else the scheduler moves the target's head to the CPU)

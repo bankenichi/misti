@@ -763,6 +763,10 @@ Round M, the prompt read's kernels (`docs/development/basalt-port.md`, "Round M:
   fork kernel writes the state and the chunk's normalized rows for the fork's conv-state store (rollback slots need
   every row), in place of Basalt's `history_batch_kernel`. They run the internal op `ggml_internal_ple_post`
   (`basalt-ple.cu`, opt-in `GGML_CUDA_BASALT_ON=pleprompt`).
+- The GDN chain of the replay graph (`gdnreplay`): `basalt-gdn.cu` matches the form `build_conv_state_replay` and
+  `build_recurrent_attn_replay` build with a drafter loaded; the kept tokens go through ggml-cuda's replay kernel
+  (unchanged), then Basalt's `gdn_recurrence` as for `gdnprompt`. The drafter's replay rows stay on ggml-cuda's
+  nodes (opt-in `GGML_CUDA_BASALT_ON=gdnreplay`).
 
 | Fork file (under `ggml/src/ggml-cuda/basalt/`) | Basalt file | Changes |
 |---|---|---|
@@ -780,6 +784,7 @@ Round M, the prompt read's kernels (`docs/development/basalt-port.md`, "Round M:
 | `ggml/src/ggml-cuda/basalt-qsa-select.cu` | the glue of `qsaselect`: the step records, the other sequences' blocks at -inf, the score windows, the cell map, the mask, the ON/OFF line and the use counter |
 | `ggml/src/ggml-cuda/basalt/glue/ple_batch.cu` | the launches of Basalt's batch PLE kernels for hidden sizes 2048 and 2560 (`ple_batch`), and the kernel that writes the conv-state rows; fork code |
 | `ggml/src/ggml-cuda/basalt-ple.cu` | the glue of `pleprompt`: the shape checks, the scratch from the pool (the chunk's rows and gates), the use counter |
+| `ggml/src/ggml-cuda/basalt-gdn.cu` (round M) | `gdnreplay`: the replay graph's chain in the matcher (CONCAT along dim 1, the CONT conv input, GATED_DELTA_NET with replay inputs), the kept tokens replayed by ggml-cuda's replay-only launch before `gdn_recurrence`, the window transposed into Basalt's history, the use counter; the drafter's stores left on ggml-cuda's nodes |
 
 Round M hooks (the hook table's rows of `qsarows` and `qsaselect`):
 
@@ -800,6 +805,8 @@ Round M hooks (the hook table's rows of `qsarows` and `qsaselect`):
 | `ggml/src/ggml-cuda/basalt-wgemm.cu`, `.cuh`, `ggml/src/ggml-cuda/basalt/CMakeLists.txt` | the switch table, the targets | `pleprompt`, `GGML_CUDA_BASALT_SW_PLEPROMPT`, `ggml-basalt-ple` | the switch and the target |
 | `src/models/qwen4exp.cpp` | `build_ple` | `"ggml_internal_ple_post"`, `build_conv_state_store(inp, conv_states_all, padded`, `inp->rep_cols_p` | a prompt ubatch's PLE block as the op; the conv state written from its output, with `rs_replay` too (the window as the state, the replay store from the op's rows) |
 | `tests/test-backend-ops.cpp`, `tests/CMakeLists.txt` | the cases, the targets | `test_ple_post`, `test-ple-post` | the card against the CPU; the CPU against `build_ple`'s nodes |
+| `ggml/src/ggml-cuda/basalt-wgemm.cu`, `.cuh`, `ggml/src/ggml-cuda/gated_delta_net.cu`, `.cuh` | the switch table, the GDN op | `gdnreplay`, `GGML_CUDA_BASALT_SW_GDNREPLAY`, `ggml_cuda_gated_delta_net_replay_state` | the switch; the replay-only launch of the op's replay path for `basalt-gdn.cu` |
+| `tests/test-backend-ops.cpp` | `test_gdn_prompt` | `n_pend`, `build_replay` | the replay form a drafter forces, the card against the CPU |
 
 Round M, the decode step's kernel (`docs/development/basalt-port.md`, "Round M: the decode step"):
 
