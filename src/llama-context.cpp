@@ -1244,6 +1244,12 @@ llama_context::~llama_context() {
         alloc_room.report();
         alloc_room.on = false;
     }
+    if (alloc_room.gmgr != nullptr && alloc_room.set_check != nullptr) {
+        alloc_room.set_check(nullptr, nullptr, 0);
+        alloc_room.graph_report();
+        alloc_room.graph_on = false;
+        alloc_room.gmgr     = nullptr;
+    }
     if (elastic_kv) {
         elastic_kv->log_stats();
     }
@@ -4344,6 +4350,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ret = decode_once(rest ? *rest : batch_inp);
         llama_graph_batch_idx_off = 0;
     }
+    // round M (the 512k job): a reading after every prompt batch (a warm-up prompt's too): what its graphs let through
+    // inside them, or what another program took meanwhile, is given back now
+    if (elastic_guard_on && elastic_kv && batch_inp.tokens.size() > 16) {
+        std::string err;
+        if (!elastic_kv->guard(true, err)) {
+            LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+        }
+    }
     pp_again   = 0;
     pp_off_tok = 0;
     pp_off_out = 0;
@@ -4371,6 +4385,11 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
         const int64_t extra = batch_inp.tokens.size() > 16 ? elastic_kv->prompt_extra : 0;
         const bool    back  = extra == 0 && elastic_kv->extra > 0;
         elastic_kv->extra = extra;
+        // round M (the card read inside a graph): GGML_CUDA_CARD_TEST_STEAL's clock starts with the first prompt batch
+        // of 8,192 tokens or more (a long read's, not a warm-up's or a short turn's)
+        if (alloc_room.graph_on && alloc_room.test_start != nullptr && batch_inp.tokens.size() >= 8192) {
+            alloc_room.test_start();
+        }
         if (back && elastic_guard_on && moe_cache && moe_cache->elastic()) {
             std::string err;
             const int64_t before = moe_cache->elastic_live();
@@ -7627,6 +7646,31 @@ static void llama_alloc_room_cb(void * user, int device, size_t bytes) {
     }
 }
 
+// fork (Basalt port round M, the card read inside a graph, LLAMA_ELASTIC_GRAPH_GUARD=1): the CUDA backend calls the
+// elastic manager between two nodes of a prompt graph, at most every GGML_CUDA_CARD_CHECK_MS ms (100 by default), on the
+// thread that set the hook; the manager reads the card and gives back what the rest of the graph does not read
+static void llama_card_check_cb(void * user, int device, size_t need) {
+    auto * st = (llama_alloc_room *) user;
+    if (st == nullptr || st->gmgr == nullptr || (st->device >= 0 && device != st->device)) {
+        return;
+    }
+    std::string err;
+    if (!st->gmgr->graph_guard(need, err)) {
+        LLAMA_LOG_WARN("graph guard: %s\n", err.c_str());
+    }
+}
+
+void llama_alloc_room::graph_report() const {
+    if (gmgr == nullptr) {
+        return;
+    }
+    std::fprintf(stderr, "llama_elastic: graph guard: %llu checks, %llu gave back, %.0f MiB (%llu found nothing the rest "
+        "of a graph does not read; %llu calls from the backend)\n", (unsigned long long) gmgr->n_graph_checks,
+        (unsigned long long) gmgr->n_graph_gave, gmgr->graph_given/1048576.0, (unsigned long long) gmgr->n_graph_short,
+        (unsigned long long) (checks != nullptr ? checks() : 0));
+    std::fflush(stderr);
+}
+
 void llama_alloc_room::report() const {
     std::fprintf(stderr, "alloc room (LLAMA_ELASTIC_ALLOC_ROOM): %llu device allocations checked by the CUDA backend, the "
         "pool grown %llu times before a prompt graph (%.0f MiB), %.1f KiB of pool a prompt token\n",
@@ -7666,6 +7710,33 @@ void llama_context::alloc_room_init() {
         std::sscanf(ggml_backend_dev_name(elastic_kv->dev), "CUDA%d", &alloc_room.device);
         elastic_kv->hold_on = true;
         alloc_room.set_room(llama_alloc_room_cb, &alloc_room);
+    }
+    // round M (the card read inside a graph): opt-in until measured on the card
+    {
+        const char * genv = getenv("LLAMA_ELASTIC_GRAPH_GUARD");
+        const bool gwant = genv != nullptr && atoi(genv) != 0;
+        alloc_room.set_check  = (decltype(alloc_room.set_check))  ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_set_card_check");
+        alloc_room.checks     = (decltype(alloc_room.checks))     ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_card_checks");
+        alloc_room.test_start = (decltype(alloc_room.test_start)) ggml_backend_reg_get_proc_address(reg,
+            "ggml_backend_cuda_card_test_start");
+        // the hook is set with every elastic manager (round M, the 512k job): an allocation the card refuses inside a
+        // graph asks it first; the checks between nodes only with the switch
+        if (alloc_room.set_check != nullptr) {
+            if (alloc_room.device < 0) {
+                std::sscanf(ggml_backend_dev_name(elastic_kv->dev), "CUDA%d", &alloc_room.device);
+            }
+            alloc_room.gmgr     = elastic_kv.get();
+            alloc_room.graph_ms = alloc_room.set_check(llama_card_check_cb, &alloc_room, gwant ? 1 : 0);
+            alloc_room.graph_on = alloc_room.graph_ms > 0;
+        }
+        if (alloc_room.graph_on) {
+            std::fprintf(stderr, "llama_elastic: graph guard: ON (every %d ms)\n", alloc_room.graph_ms);
+        } else {
+            std::fprintf(stderr, "llama_elastic: graph guard: %s\n", !gwant ? "OFF" :
+                alloc_room.set_check == nullptr ? "OFF (the backend has no check hook)" : "OFF (GGML_CUDA_CARD_CHECK_MS=0)");
+        }
     }
     std::fprintf(stderr, "llama_context: the fit's order (LLAMA_ELASTIC_ALLOC_ROOM): %s\n", alloc_room.on
         ? "ON (the expert cache takes its room at the final settle, after the load's last allocation; after it, yield "
@@ -7740,6 +7811,14 @@ bool llama_context::vram_settle_final(llama_context * other) {
     if (elastic_kv) {
         const char * e = getenv("LLAMA_ELASTIC_GUARD");
         elastic_guard_on = e == nullptr || atoi(e) != 0;
+        // round M (the 512k job): the first reading right after the settle, not at the first real prompt: what other
+        // programs took while the model loaded is given back before the warm-up's graphs allocate
+        if (elastic_guard_on) {
+            std::string err;
+            if (!elastic_kv->guard(true, err)) {
+                LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+            }
+        }
     }
     const char * guard = !elastic_kv ? "" : elastic_guard_on
         ? "; the guard is ON (before every prompt batch, after every prompt ubatch and every 8 decode calls: below the "

@@ -649,6 +649,57 @@ bool llama_elastic_kv::give_all(const char * why, std::string & e) {
     return true;
 }
 
+bool llama_elastic_kv::graph_guard(size_t need, std::string & e) {
+    if (busy > 0 || !settled || cache == nullptr || !cache->elastic()) {
+        return true;
+    }
+    const elastic_busy moving(busy);
+    n_graph_checks++;
+    const int64_t r = room() - (int64_t) need;
+    if (r >= 0) {
+        return true;
+    }
+    const int64_t g      = (int64_t) std::max<size_t>(gran, 1);
+    const int64_t mapped = (int64_t) cache->elastic_mapped();
+    const int64_t cfloor = std::min<int64_t>(cache->elastic_floor(), cache->elastic_slots());
+    int64_t keep = std::max<int64_t>(mapped - (-r + g - 1)/g*g, mapped - g*cache_spare_granules());
+    // a segment longer than the cut (the arena's head segments) goes whole, else none of it would (give_to_reserve)
+    const int64_t cand = cache->elastic_seg_start_below(keep + 1);
+    if (cand >= 0 && cand < keep && cache->elastic_slots_after_shrink(cand) >= cfloor) {
+        keep = cand;
+    }
+    if (keep >= mapped) {
+        n_graph_short++;
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t before = cache->elastic_live();
+    int64_t gave = 0, safe = 0;
+    if (!cache->elastic_shrink_in_graph(keep, gave, safe, e)) {
+        return false;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (gave <= 0) {
+        n_graph_short++;
+        if ((n_graph_short & (n_graph_short - 1)) != 0) {
+            return true; // logged at the 1st, 2nd, 4th, ... time
+        }
+        LLAMA_ELASTIC_LOG("graph guard: the card: %lld MiB free inside a graph, below the %lld MiB margin: nothing the "
+            "rest of the graph does not read to give (the first %lld slots are free to go), %.1f ms\n",
+            (long long) ((r + reserve + extra) >> 20), (long long) ((reserve + extra) >> 20), (long long) safe, ms);
+        return true;
+    }
+    n_graph_gave++;
+    graph_given += gave;
+    owed = true;
+    ms_moves += ms;
+    LLAMA_ELASTIC_LOG("graph guard: the card: %lld MiB free inside a graph, below the %lld MiB margin: the expert cache "
+        "yields %lld -> %lld slots (%.0f MiB) the rest of the graph does not read, %lld MiB free now, in %.1f ms\n",
+        (long long) ((r + reserve + extra) >> 20), (long long) ((reserve + extra) >> 20), (long long) before,
+        (long long) cache->elastic_live(), gave/1048576.0, (long long) ((room() + reserve + extra) >> 20), ms);
+    return true;
+}
+
 int64_t llama_elastic_kv::ceiling() const {
     // kv_ceiling_side: the free VRAM above the reserve, plus what the cache's segments down to its floor pay for
     int64_t spare = room();

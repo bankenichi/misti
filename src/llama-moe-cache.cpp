@@ -1205,6 +1205,9 @@ struct llama_moe_cache::impl {
     int64_t stream_min    = 0;        // the ubatch size from which a graph streams (Basalt's stream-all size)
     ggml_moe_host stream_desc = {};       // the hook of the stream ops
     std::vector<uint64_t> stream_ticket;  // [n_layer] the ticket of each streamed layer of the running graph, 0 if none
+    // round M (the card read inside a graph): [n_layer] the lowest cache slot a streamed layer's job reads (its copies
+    // from cached slots and, in place, its matmuls), INT32_MAX if none
+    std::vector<int32_t>  stream_min_slot;
     std::vector<int32_t>  stream_buf;     // [n_layer] its ring entry
     std::vector<uint64_t> stream_waited;  // [n_layer] the last ticket whose wait the compute stream queued
     std::vector<uint64_t> stream_last; // [stream_n_max] the last ticket of each ring entry
@@ -3301,6 +3304,17 @@ struct llama_moe_cache::impl {
                 const int32_t s = slots[e];
                 return s < g.n_slots && (!admit || g.slot_batch[s] <= done) ? s : -1;
             };
+            if (stream_min_slot.size() < layers.size()) {
+                stream_min_slot.assign(layers.size(), INT32_MAX);
+            }
+            {
+                int32_t lo = INT32_MAX;
+                for (int32_t e = 0; e < ne; ++e) {
+                    const int32_t s = cached(e);
+                    lo = s >= 0 ? std::min(lo, s) : lo;
+                }
+                stream_min_slot[il] = lo;
+            }
             // in place: the cached experts stay in their slots, the others go to their ring slots; the map goes up
             // with the entry's copies, ahead of the wait the matmuls' slot lookup is behind
             const bool inplace = stream_inplace && g.stream_map != nullptr;
@@ -3912,6 +3926,85 @@ struct llama_moe_cache::impl {
     // Basalt's ExpertCache::shrink with what the engine does around it (kv_fit_side): the cache's own copies in flight
     // land, a ring loan reaching below the cut comes back (its slots are the last ones), the experts in the slots that
     // go leave the cache, and the segments go back to the driver
+    // round M (the card read inside a graph): how many of the group's first slots nothing still to come in the running
+    // graph reads, 0 when that is not known. Read: the slots a loan or the ring holds (a prompt batch's buffers, the
+    // streamed layers' entries), the cached slots of every streamed layer whose matmuls are not queued yet (its job's
+    // copies and in-place reads, fixed when the graph started), and the slot map of every other layer of the group
+    // (a graph that does not stream reads them; a layer outside this graph is counted too). Not known: a layer-major
+    // batch (its pieces read the same entries again after their tickets), a graph with hosted layers (the device reads
+    // the residency table, a miss the last slot) and an admission batch still uploading (it writes slots)
+    int64_t elastic_graph_safe_cut() const {
+        if (elastic_group < 0 || lm_on || host_last) {
+            return 0;
+        }
+        if (admit && admit->n_submitted != admit->n_done.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        const group & g = groups[elastic_group];
+        int64_t k = g.n_slots;
+        if (g.lru.n_lent > 0) {
+            k = std::min<int64_t>(k, g.lru.lent0);
+        }
+        std::vector<char> streamed(layers.size(), 0);
+        if (stream && !stream_list.empty()) {
+            const uint64_t rel = stream->released.load(std::memory_order_acquire);
+            for (const auto & [il, buf] : stream_list) {
+                GGML_UNUSED(buf);
+                streamed[il] = 1;
+                if (layers[il].ig != elastic_group) {
+                    continue;
+                }
+                if (stream_ticket[il] == 0 || stream_ticket[il] > rel) {
+                    k = std::min<int64_t>(k, (size_t) il < stream_min_slot.size() ? stream_min_slot[il] : 0);
+                }
+            }
+        }
+        const int32_t ne = stream_n_expert(g);
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (streamed[il] || layers[il].ig != elastic_group || il >= g.lru.slot_map.size() || g.lru.slot_map[il] == nullptr) {
+                continue;
+            }
+            const int32_t * sm = g.lru.slot_map[il];
+            for (int32_t e = 0; e < ne; ++e) {
+                if (sm[e] >= 0 && sm[e] < g.n_slots) {
+                    k = std::min<int64_t>(k, sm[e]);
+                }
+            }
+        }
+        return std::max<int64_t>(k, 0);
+    }
+
+    // round M (the card read inside a graph): elastic_shrink between two nodes of a running graph: the cut stops below
+    // the slots the graph still reads (elastic_graph_safe_cut), nothing is drained or given back (the streamer's
+    // tickets wait for the compute thread, which is here), and the unmapping waits for the device (the nodes queued
+    // before it may read the slots that go). `gave`: the bytes unmapped; `safe`: the slots the cut could reach
+    bool elastic_shrink_in_graph(int64_t keep, int64_t & gave, int64_t & safe, std::string & err) {
+        gave = 0;
+        group & g = groups[elastic_group];
+        safe = elastic_graph_safe_cut();
+        const int64_t mapped = (int64_t) elastic_arena.mapped_bytes();
+        const int64_t step   = std::max<int64_t>((int64_t) elastic_arena.gran, 1);
+        while (keep < mapped && g.n_slots - elastic_arena.slots_after_shrink(keep) > safe) {
+            keep += step;
+        }
+        if (keep >= mapped) {
+            return true;
+        }
+        const int64_t live_after = elastic_arena.slots_after_shrink(keep);
+        if (live_after >= elastic_arena.live()) {
+            return true;
+        }
+        const int32_t k = (int32_t) (g.n_slots - live_after);
+        const size_t n0 = elastic_evicted.size();
+        g.lru.retire(k, elastic_evicted);
+        n_elastic_evicted += elastic_evicted.size() - n0;
+        const bool ok = elastic_arena.shrink(keep, err);
+        elastic_sync_lru(); // a refused unmap leaves its slots in the cache, empty
+        n_elastic_shrinks += ok ? 1 : 0;
+        gave = mapped - (int64_t) elastic_arena.mapped_bytes();
+        return ok;
+    }
+
     bool elastic_shrink(int64_t keep, std::string & err) {
         group & g = groups[elastic_group];
         const int64_t live_after = elastic_arena.slots_after_shrink(keep);
@@ -4121,6 +4214,12 @@ int64_t llama_moe_cache::elastic_seg_start_below(int64_t pos) const {
 
 bool llama_moe_cache::elastic_shrink(int64_t keep_bytes, std::string & err) {
     return pimpl->elastic_group >= 0 && pimpl->elastic_shrink(keep_bytes, err);
+}
+
+bool llama_moe_cache::elastic_shrink_in_graph(int64_t keep_bytes, int64_t & gave, int64_t & safe_slots, std::string & err) {
+    gave       = 0;
+    safe_slots = 0;
+    return pimpl->elastic_group < 0 || pimpl->elastic_shrink_in_graph(keep_bytes, gave, safe_slots, err);
 }
 
 bool llama_moe_cache::elastic_grow(size_t want_bytes, std::string & err) {

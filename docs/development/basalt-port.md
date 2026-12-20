@@ -2857,6 +2857,86 @@ Not yet answered: a pool growth inside a graph that the gate refuses still abort
 growth of ... does not fit the card`), since a graph cannot be run again from inside the backend; and speed was not
 measured with these builds, so what the margin and the 128-slot slack cost is not known.
 
+### Round M: the card read inside a graph (2026-12-20, built without the card)
+
+Three changes on one branch; **all three are built and not yet run on the card.**
+
+**The fit's order is the default.** The 512k job's `base` arm (no `LLAMA_ELASTIC_ALLOC_ROOM`) lost two requests right
+after the 150k read: the guard gave the cache 1,388 MiB back, the next prompt's compute buffers (1,996 MiB) found 472
+MiB of the card free, `graph_reserve` failed and the request returned "failed to allocate compute pp buffers". The
+same requests held in `fit_base`, whose only difference was `LLAMA_ELASTIC_ALLOC_ROOM=1`. The room hook is now on with
+every elastic manager (`LLAMA_ELASTIC_ALLOC_ROOM=0` turns it off; the ON line is unchanged), and a scheduler reserve
+the card still refuses makes the cache give every granule above its floor (`llama_elastic_kv::give_all`, owed back to
+the guard) and runs once more: only a reserve that does not fit with the cache at its floor fails. Its line:
+`alloc room: compute buffers the card refused: the expert cache yields A -> B slots ...`.
+
+Five more arms of the job died at load or at their first requests: other programs grew by about 1 GB while the server
+loaded, the card read 0 MiB free, and an allocation of a few bytes inside a graph (`hc rows`, `ggml_cuda_card_malloc`)
+was refused and aborted the process. Inside a graph the room hook cannot move the cache (the graph reads it), so an
+allocation the card refuses there now first calls the card's check hook with the bytes it needs (set with every
+elastic manager, the periodic checks below stay opt-in): the cache gives what the rest of the graph does not read, for
+the bytes and the margin, and the card is asked again. Where nothing can move (a CUDA graph's capture, a hosted or
+layer-major graph, an admission uploading), an allocation of up to `GGML_CUDA_CARD_GRAPH_DEBT_MIB` (256) goes through,
+counted as granted inside a graph (`... inside a graph goes through without the card's room ...`): the manager's next
+reading, after the graph, gives the cache's slots for it and raises the margin by it. This is the one place where the
+order is allocate first, yield after, and it is bounded; a larger one stays the card's out of memory. The guard also
+reads the card right after the final settle and after every prompt batch (warm-up prompts included), not only from the
+first real prompt. Still open: while the server is idle between requests nothing reads the card.
+
+**A refused prompt chunk: only the rest runs again.** The `fit_stack_again` arm (`LLAMA_PROMPT_LEND_TEST_REFUSE=4`)
+failed its request: the wrapper removed the whole batch from the memory and ran it again, but the hybrid memory's
+recurrent part refuses a partial removal (its state is the sequence's end), so nothing was removed (positions to 24,063
+stayed) and the batch, starting at 16,384, was "inconsistent". Now the chunks decoded before the refused one stay. The
+refused chunk's own `apply()` is undone: the recurrent cells' metadata (positions, tails, the rollback index) taken
+before it is put back (`llama_memory_recurrent::meta_save/meta_restore`; the states are written only by the graph, which
+did not run), then its positions leave the attention cells and the indexer keys (`seq_rm` from the chunk's first
+position). `decode()` runs the batch's tokens after the first part: in the chunks the cache lends now, then (a second
+refusal) in plain ubatches. The rest's rows go after the first part's: outputs (`n_outputs_prev`, `output_ids` by
+token of the whole batch), the next-token rows and layer inputs on the host (`n_tokens_prev`) and on the device
+(`llama_graph_batch_idx_off`, added to `llm_graph_input_batch_idxs`). The first part is a prefix only for a batch of
+one sequence in position order (a prompt); any other batch leaves the memory whole as before, and if the memory
+refuses that, the batch fails with an error line instead of an inconsistent memory. Its line keeps its start:
+`the batch of N tokens runs again (in the chunks the cache lends now): from its token K, the K tokens decoded before
+the refused chunk stay in the memory`; `[1-9][0-9]* batches run again` is unchanged. Not testable on the CPU: the
+loan exists only with the CUDA expert cache's prefill streaming.
+
+**The card read inside a graph** (`LLAMA_ELASTIC_GRAPH_GUARD=1`, opt-in until measured). The CUDA backend calls a
+check hook (beside the room hook, same registration) between two nodes of a graph it evaluates node by node, at most
+every `GGML_CUDA_CARD_CHECK_MS` ms of wall time from the graph's start (100 by default, 0: off), on the thread that set
+it. A captured CUDA graph (the decode step) has no node boundaries and is not checked, nor are a concurrent region's
+nodes (its streams join first); a graph shorter than the period has no check, and the guard between graphs covers
+those. The elastic manager reads the card (the same NVML reader) and, under its margin, the expert cache gives back
+in the guard's order (its first slots, by the shortfall, down to its floor) what no node still to run reads:
+
+- given back: the cache's first slots below every slot the rest of the graph reads. Read are: the slots a prompt
+  loan or the streaming ring holds (the graph's own buffers); the cached slots of every streamed layer whose matmuls are
+  not queued yet (its job's copies and in-place reads, fixed when the graph started, `stream_min_slot`); and the slot
+  map of every other layer of the group (a graph that does not stream reads them). The unmapping waits for the device
+  first (the nodes already queued may still read the slots that go).
+- not given back inside a graph, and why: nothing at all in a layer-major batch (its pieces read the ring entries again
+  after their tickets), in a graph with hosted layers (the device reads the residency table, a miss the last slot) or
+  while an admission batch uploads (it writes slots); the elastic KV's tail (the graph's attention reads the cells);
+  the lent prompt buffers and the ring (the graph's own tensors); the CUDA pool's blocks (they hold the graph's
+  intermediates; the pool has no shrink); the room hook stays a no-op inside a graph. The guard's usual path
+  (`give_to_reserve`) cannot run there: it drains the context and the streamer, whose tickets wait for the compute
+  thread that is making the call.
+
+Lines: `llama_elastic: graph guard: ON (every N ms)` at load; per yield `graph guard: the card: N MiB free inside a
+graph, below the M MiB margin: the expert cache yields A -> B slots (X MiB) the rest of the graph does not read ...`;
+at exit `llama_elastic: graph guard: N checks, M gave back, X MiB (...)`. A test's switch orders the burst:
+`GGML_CUDA_CARD_TEST_STEAL=MIB@MS` makes the card's reader report MIB less free from MS ms after the first prompt
+batch of 8,192 tokens or more started (`ggml_cuda_card: TEST_STEAL: reporting N MiB less free from now`). Cost: a check
+is one `cudaMemGetInfo` and one `nvmlDeviceGetMemoryInfo` (measured from the CPU on this machine: median 2.6 us, p99 3.6
+us; the handle is cached) and a clock read per node (7,679 nodes in a prompt graph, about 0.2 ms of a 4 to 6 s graph):
+well under 0.1 %.
+
+An in-graph pool growth the gate refuses (`ggml_cuda_card_take`, then `GGML_ABORT ... does not fit the card`) now
+calls the same check hook first, with the bytes it needs (`graph_guard(need)`: the card's free memory less the growth
+against the margin), and asks the card once more; the room hook itself stays a no-op inside a graph. What remains: the
+abort still comes when the graph guard is off, under a CUDA graph's capture, in a concurrent region, in a layer-major
+batch, a hosted graph or while an admission uploads (no check runs there), and when what the rest of the graph does not
+read is less than the growth (a graph cannot be run again from inside the backend).
+
 ### Round M: the decode step (2026-12-19 and 20)
 
 Where round L's decode time went, read from its logs (the 512k job at build 7c8224f0f: the server's step timing; a

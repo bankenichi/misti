@@ -61,6 +61,15 @@ struct llama_alloc_room {
     void     (*pool_peak)(ggml_backend_t, size_t *, size_t *)      = nullptr;
     void     (*set_room)(void (*)(void *, int, size_t), void *)    = nullptr;
     uint64_t (*calls)()                                            = nullptr;
+    // round M (the card read inside a graph, LLAMA_ELASTIC_GRAPH_GUARD=1): the backend's check hook between two nodes,
+    // its counter, and GGML_CUDA_CARD_TEST_STEAL's clock (started by the first prompt batch of 8,192 tokens or more)
+    bool     graph_on   = false;
+    int      graph_ms   = 0;
+    int      (*set_check)(void (*)(void *, int, size_t), void *, int) = nullptr;
+    uint64_t (*checks)()                                           = nullptr;
+    void     (*test_start)()                                       = nullptr;
+    llama_elastic_kv * gmgr = nullptr;
+    void graph_report() const;
     double   rate       = 0.0; // the most pool bytes in use per token of a prompt ubatch of 1,024 tokens or more
     uint64_t n_reserves = 0;   // the pool grown before a graph
     size_t   reserved   = 0;   // bytes grown so
