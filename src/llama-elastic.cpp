@@ -646,6 +646,14 @@ bool llama_elastic_kv::decode_guard(std::string & e) {
         owed       = true;
         recheck    = true;
         regrow_due = false; // the room the slices were taking is gone; the guard's hysteresis decides when it is back
+        if (regrow_n > 0 && regrow_prompt) {
+            std::fprintf(stderr, "regrow: after the prompt the expert cache takes %lld -> %lld slots back (in %d slices, "
+                "%.1f ms in all, ended by a cut)\n", (long long) regrow_live0, (long long) before, regrow_n, regrow_ms);
+            std::fflush(stderr);
+        }
+        regrow_live0 = -1;
+        regrow_n     = 0;
+        regrow_ms    = 0.0;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         ms_moves += ms;
         decode_yield_max_ms = std::max(decode_yield_max_ms, ms);
