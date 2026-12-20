@@ -3651,7 +3651,11 @@ struct llama_moe_cache::impl {
         }
         const size_t r0 = n_loan_refilled;
         for (group & g : groups) {
-            if (!g.lru.lent.empty()) {
+            // several server slots: a batch that was paused earlier can end while another slot's streamed batch has
+            // the slots lent again (pp_pause returned early above, so nothing came back). The entries in `lent` are
+            // that lend's then, and its own return refills them; refilling here would put experts into lent slots
+            // (moe_cache_lru::refill asserts on it: six slots at once aborted there on 2026-12-20).
+            if (!g.lru.lent.empty() && g.lru.n_lent == 0) {
                 const size_t n0 = n_loan_refilled;
                 refill_loan(g);
                 n_pp_refilled += n_loan_refilled - n0;
