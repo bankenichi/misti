@@ -131,6 +131,10 @@ bool run_case(int64_t N, int64_t T, uint32_t seed, int64_t n_rs = 0) {
         }
     }
     double err_s = 0, ref_s = 0;
+    // fork (round M, the drafter's replay rows): the store bit for bit. Its window columns must be the cache's own bits
+    // (what the generic get_rows of the window gives), its x columns the bits of the op's normalized rows (the store is a
+    // copy through the transposed view, no arithmetic)
+    int64_t n_bits_diff = 0;
     if (stored != nullptr) { // the generic store: columns HIST + T - n_dst .. of [window | x], channels first
         const float * sd = (const float *) stored->data;
         for (int64_t j = 0; j < n_dst; ++j) {
@@ -139,14 +143,18 @@ bool run_case(int64_t N, int64_t T, uint32_t seed, int64_t n_rs = 0) {
                 const double e = r < HIST ? st[c*HIST + r] : normed[(r - HIST)*D + c];
                 err_s += (sd[j*D + c] - e)*(sd[j*D + c] - e);
                 ref_s += e*e;
+                const float eb = r < HIST ? hr[(k0 + r)*D + c] : o[D*T + c*W + r];
+                n_bits_diff += memcmp(&sd[j*D + c], &eb, sizeof(float)) != 0;
             }
         }
     }
     ggml_free(ctx);
     const double nh = err_h/ref_h, np = err_p/ref_p, ns = stored != nullptr ? err_s/ref_s : 0.0;
-    const bool ok = nh < 1e-10 && np < 1e-10 && ns < 1e-10;
-    printf("n_embd %lld, %lld tokens, replay rows %lld: streams nmse %.3g, store rows nmse %.3g, replay store nmse %.3g: %s\n",
-           (long long) N, (long long) T, (long long) (n_rs > 0 ? n_rows : 0), nh, np, ns, ok ? "OK" : "FAIL");
+    const bool ok = nh < 1e-10 && np < 1e-10 && ns < 1e-10 && n_bits_diff == 0;
+    printf("n_embd %lld, %lld tokens, replay rows %lld: streams nmse %.3g, store rows nmse %.3g, replay store nmse %.3g, "
+           "replay store values not bit-equal %lld: %s\n",
+           (long long) N, (long long) T, (long long) (n_rs > 0 ? n_rows : 0), nh, np, ns, (long long) n_bits_diff,
+           ok ? "OK" : "FAIL");
     return ok;
 }
 
