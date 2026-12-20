@@ -2937,6 +2937,18 @@ abort still comes when the graph guard is off, under a CUDA graph's capture, in 
 batch, a hosted graph or while an admission uploads (no check runs there), and when what the rest of the graph does not
 read is less than the growth (a graph cannot be run again from inside the backend).
 
+The steal arm's first run (`GGML_CUDA_CARD_TEST_STEAL=768@2000`) ended a request in "Compute error" (a 3.4 MiB
+device allocation refused) and then aborted on a 212 MiB pool growth, both outside a graph, with about 3,500 cache slots
+held. The cause: the switch reached only the gate's reader (`ggml_cuda_device_memory_raw`), not the device's
+`get_memory`, which llama's guard, room hook and settle read; they saw the 768 MiB the gate refused, so the hook gave
+nothing, the guard never ran below its margin and the settle mapped the cache until the gate's 0 MiB. The switch now
+reaches both readers, as memory another program took does. And a refusal outside a graph no longer stands on the
+hook's first answer: `ggml_cuda_card_take` calls the room hook again with the card's own shortfall
+(`GGML_CUDA_ROOM_FORCE`), `make_room` gives that and the margin whatever `room()` reads (down to the cache's floor), and
+the card is asked once more, up to three times; one line an event, `alloc room: the card refused an allocation, N MiB
+short: the expert cache yields A -> B slots (M MiB)[, at its floor], F MiB free now`. Only a cache at its floor leaves
+the refusal (a failed request, or the pool's abort) standing.
+
 ### Round M: the decode step (2026-12-19 and 20)
 
 Where round L's decode time went, read from its logs (the 512k job at build 7c8224f0f: the server's step timing; a

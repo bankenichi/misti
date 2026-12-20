@@ -583,12 +583,37 @@ bool llama_elastic_kv::guard(bool force, std::string & e) {
 }
 
 bool llama_elastic_kv::make_room(size_t bytes, std::string & e) {
+    // round M (the steal arm): the CUDA backend's second call, after the card refused: `bytes` is what the card is
+    // short of; the cache gives it and the margin whatever room() says, down to its floor at most
+    const bool forced = (bytes & LLAMA_ELASTIC_ROOM_FORCE) != 0;
+    bytes &= ~LLAMA_ELASTIC_ROOM_FORCE;
     if (busy > 0 || !settled || cache == nullptr || !cache->elastic()) {
         return true;
     }
     const elastic_busy moving(busy);
     n_room_calls++;
     const int64_t r = room();
+    if (forced) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int64_t before = cache->elastic_live();
+        const int64_t mapped = (int64_t) cache->elastic_mapped();
+        if (!give_to_reserve(e, r + (int64_t) bytes + reserve + extra)) {
+            return false;
+        }
+        const int64_t gave = mapped - (int64_t) cache->elastic_mapped();
+        if (gave > 0) {
+            n_room_yields++;
+            room_given += gave;
+            owed        = true;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ms_moves += ms;
+        LLAMA_ELASTIC_LOG("alloc room: the card refused an allocation, %.0f MiB short: the expert cache yields %lld -> %lld "
+            "slots (%.0f MiB)%s, %lld MiB free now, in %.1f ms\n", bytes/1048576.0, (long long) before,
+            (long long) cache->elastic_live(), gave/1048576.0, gave > 0 ? "" : ", at its floor",
+            (long long) ((room() + reserve + extra) >> 20), ms);
+        return true;
+    }
     if (r - (int64_t) bytes >= 0) {
         return true;
     }

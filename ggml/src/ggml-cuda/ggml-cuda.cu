@@ -357,6 +357,9 @@ static cudaError_t ggml_cuda_device_malloc_impl(void ** ptr, size_t size, int de
 // so before each one outside a graph the hook gives the expert cache's memory back to the driver first. Inside a graph
 // nothing can move (the graph reads the cache), and only the thread that set the hook calls it (the cache is not locked)
 typedef void (*ggml_backend_cuda_alloc_room_t)(void * user, int device, size_t bytes);
+// bytes with this bit: the card refused after the first call; the rest is what it is short of (llama's
+// LLAMA_ELASTIC_ROOM_FORCE): the cache gives it and its margin whatever its own reading says
+static constexpr size_t GGML_CUDA_ROOM_FORCE = (size_t) 1 << 63;
 static ggml_backend_cuda_alloc_room_t g_alloc_room        = nullptr;
 static void *                         g_alloc_room_user   = nullptr;
 static std::thread::id                g_alloc_room_thread;
@@ -659,6 +662,25 @@ bool ggml_cuda_card_take(size_t bytes, const char * what) {
     }
     if (ggml_cuda_card_fits(bytes, what)) {
         return true;
+    }
+    // round M (the steal arm): outside a graph a refusal after the room hook asks it again with the card's own shortfall
+    // (GGML_CUDA_ROOM_FORCE): the cache gives that and the margin whatever its own reading said, and the card is asked
+    // once more; only a cache at its floor (the hook gives nothing) leaves the refusal standing
+    if (g_cuda_graph_depth == 0 && g_alloc_room != nullptr) {
+        for (int i = 0; i < 3; ++i) {
+            size_t free = 0, total = 0;
+            if (!ggml_cuda_card_memory(device, &free, &total)) {
+                break;
+            }
+            const uint64_t calls = g_alloc_room_calls.load();
+            ggml_cuda_alloc_room(device, GGML_CUDA_ROOM_FORCE | std::max<size_t>(bytes > free ? bytes - free : 0, 1u << 20));
+            if (g_alloc_room_calls.load() == calls) {
+                break; // the hook did not run (another thread, or inside the hook)
+            }
+            if (ggml_cuda_card_fits(bytes, what)) {
+                return true;
+            }
+        }
     }
     // round M (the 512k job): inside a graph run node by node the check hook gives what the rest of the graph does not
     // read, for these bytes and the margin, and the card is asked once more (on by default with an elastic manager)
@@ -5592,6 +5614,12 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
         }
     }
 #endif // defined(__linux__) && !defined(GGML_USE_HIP)
+
+    // fork (round M, the steal arm): GGML_CUDA_CARD_TEST_STEAL reaches this reader too, as another program's memory
+    // would: llama's guard and room hook read here, and without it they saw the stolen MiB the gate refused
+    if (const size_t steal = ggml_cuda_card_test_steal(); steal > 0) {
+        *free = *free > steal ? *free - steal : 0;
+    }
 
     // fork (round M): the card is the device without its reserve (ggml-cuda-card.h): what is reserved is in neither
     // the total nor the free memory, so nothing above the backend sizes against it
