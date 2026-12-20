@@ -3175,8 +3175,10 @@ normalized rows and gates from the pool (4 x hidden x tokens floats and 4 x toke
 Eps is Basalt's 1e-6 (the generic nodes use the model's RMS eps). ON line `ggml_cuda_basalt: pleprompt ON on device
 N: ...`; uses counted in tokens (`ggml_cuda_basalt: pleprompt: N uses (M tokens)`). CPU checks: `test-ple-post` (the
 CPU op against `build_ple`'s nodes in double, nmse about 1e-13 on 40, 5 and 21 tokens, both hidden sizes) and
-`test-backend-ops -o ggml_internal_ple_post` (3 cases, the card against the CPU when a card runs it). Not combined
-with: several sequences in one ubatch (the generic nodes run), BF16 streams (the generic nodes run).
+`test-backend-ops -o ggml_internal_ple_post` (3 cases, the card against the CPU when a card runs it). The generic
+nodes still run for a ubatch of several sequences, one of fewer than 17 tokens (decode and verify windows), a replay
+ubatch (`rs_replay`) and a layer on the CPU; `hcprompt`'s BF16 streams are cast to F32 before the block
+(`hc_flush`), so it combines with `hcprompt`. A job that asserts uses must send a one-sequence prompt.
 
 `qsaunion` and the mask path: `qsaunion` serves the mask path (`TOP_K_MASK` masks); with `LLAMA_QSA_IDS=1` no node
 takes it, so a job must not count on it there. Until this round it turned a q8_0 cache into a whole-cache FP16 copy
