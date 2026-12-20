@@ -1054,3 +1054,8 @@ seldec	tests/test-backend-ops.cpp	(file)	new test_qsa_select\(9001, 0, 1\)	1	req
 alloc-room	src/llama-context.cpp	llama_context::alloc_room_init	env == nullptr \|\| atoi\(env\) != 0	1	required	round M (the 512k job): the fit's order is on by default; LLAMA_ELASTIC_ALLOC_ROOM=0 turns it off
 alloc-room	src/llama-context.cpp	llama_context::graph_reserve	\bgive_all\("compute buffers the card refused"	1	required	a reserve the card refused: the cache gives all it can above its floor and the reserve runs once more
 alloc-room	src/llama-elastic.cpp	(file)	^bool llama_elastic_kv::give_all\(	1	required	the cache's granules above its floor, owed back to the guard
+prompt-lend	src/llama-memory-recurrent.h	(file)	void meta_restore\(const meta_snapshot	1	required	round M (the 512k job): the recurrent cells' metadata before a refused chunk's apply, put back
+prompt-lend	src/llama-context.cpp	llama_context::decode_once	pp_recr->meta_restore\(pp_snap\)	1	required	the refused chunk's apply undone; the chunks decoded before it stay in the memory
+prompt-lend	src/llama-context.cpp	llama_context::decode	next->tokens\.erase\(	1	required	only the batch's tokens after those decoded run again
+prompt-lend	src/llama-context.cpp	llama_context::decode_once	int64_t n_tokens_prev  = pp_off_tok;	1	required	the rest's host rows (outputs, next-token rows, layer inputs) after the first part's
+prompt-lend	src/llama-graph.cpp	llm_graph_input_batch_idxs::set_input	\+ llama_graph_batch_idx_off	1	required	the rest's device rows after the first part's

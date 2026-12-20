@@ -4304,7 +4304,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const void * const seen0 = nextn_buf_seen;
     const bool         ev0[2] = { nextn_ev_set[0], nextn_ev_set[1] };
 
-    pp_again = 0;
+    pp_again   = 0;
+    pp_off_tok = 0;
+    pp_off_out = 0;
+    pp_off_ids.clear();
+    // round M (the 512k job): the part of the batch that runs again: the tokens after those decoded before the refused
+    // chunk (they stay in the memory, and a recurrent state cannot be taken back to the batch's start)
+    std::unique_ptr<llama_batch_ext> rest;
     int ret = decode_once(batch_inp);
     while (ret == LLAMA_DECODE_PP_AGAIN) {
         pp_again++;
@@ -4315,14 +4321,33 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         nextn_buf_seen  = seen0;
         nextn_ev_set[0] = ev0[0];
         nextn_ev_set[1] = ev0[1];
-        n_queued_tokens -= std::min<int64_t>(n_queued_tokens, (int64_t) batch_inp.tokens.size());
-        std::fprintf(stderr, "llama_context: prompt on lent buffers: the batch of %zu tokens runs again (%s)\n",
+        const llama_batch_ext & cur = rest ? *rest : batch_inp;
+        const uint32_t done = std::min<uint32_t>(pp_resume_tok, (uint32_t) cur.tokens.size());
+        n_queued_tokens -= std::min<int64_t>(n_queued_tokens, (int64_t) (cur.tokens.size() - done));
+        if (done > 0) {
+            auto next = std::make_unique<llama_batch_ext>(cur);
+            next->tokens.erase(next->tokens.begin(), next->tokens.begin() + done);
+            for (int32_t id : pp_resume_ids) {
+                pp_off_ids.push_back(id + (int32_t) pp_off_tok);
+            }
+            pp_off_tok += done;
+            pp_off_out += pp_resume_out;
+            rest = std::move(next);
+        }
+        std::fprintf(stderr, "llama_context: prompt on lent buffers: the batch of %zu tokens runs again (%s): from its "
+            "token %u, the %u tokens decoded before the refused chunk stay in the memory\n",
             batch_inp.tokens.size(), pp_again == 1 ? "in the chunks the cache lends now" :
-                                                     "in ubatches on the context's own buffers");
+                                                     "in ubatches on the context's own buffers",
+            pp_off_tok, pp_off_tok);
         std::fflush(stderr);
-        ret = decode_once(batch_inp);
+        llama_graph_batch_idx_off = pp_off_tok; // the device rows of the rest (next-token rows, layer inputs)
+        ret = decode_once(rest ? *rest : batch_inp);
+        llama_graph_batch_idx_off = 0;
     }
-    pp_again = 0;
+    pp_again   = 0;
+    pp_off_tok = 0;
+    pp_off_out = 0;
+    pp_off_ids.clear();
     return ret;
 }
 
@@ -4521,7 +4546,12 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
     sync_pending = true;
 
     output_swaps.clear();
-    embd_batch_idxs.clear();
+    // round M: the rest of a batch keeps the first part's indices (its rows stay where the first run put them)
+    if (pp_off_tok > 0 && embd_batch_idxs.size() >= pp_off_tok) {
+        embd_batch_idxs.resize(pp_off_tok);
+    } else {
+        embd_batch_idxs.clear();
+    }
 
     sched_reserve();
 
@@ -4625,9 +4655,9 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
         break;
     }
 
-    // reserve output buffer
-    if (output_reserve(n_outputs_all) < n_outputs_all) {
-        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
+    // reserve output buffer (round M: with the rows of a batch's first part, when only its rest runs again)
+    if (output_reserve(pp_off_out + n_outputs_all) < pp_off_out + n_outputs_all) {
+        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, pp_off_out + n_outputs_all);
         return -2;
     };
 
@@ -4663,8 +4693,20 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
         llama_sampler_backend_begin(entry.second);
     }
 
-    int64_t n_outputs_prev = 0;
-    int64_t n_tokens_prev  = 0;
+    // round M: the rest of a batch writes its rows after the first part's
+    int64_t n_outputs_prev = pp_off_out;
+    int64_t n_tokens_prev  = pp_off_tok;
+    // round M: a prompt chunk on lent buffers: the recurrent cells' metadata before its apply (put back if it finds no
+    // loan), and the memory's recurrent part
+    llama_memory_recurrent * pp_recr = nullptr;
+    if (pp_batch) {
+        if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+            pp_recr = hyb->get_mem_recr();
+        } else {
+            pp_recr = dynamic_cast<llama_memory_recurrent *>(memory.get());
+        }
+    }
+    llama_memory_recurrent::meta_snapshot pp_snap;
 
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
@@ -4833,6 +4875,9 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
                 "is given no loan\n", (long long) pp_test_at, ubatch.n_tokens);
             fflush(stderr);
         }
+        if (pp_ub && pp_recr != nullptr) {
+            pp_recr->meta_save(pp_snap);
+        }
         const auto * res = pp_test ? nullptr :
             process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
         if (pp_ub && res != nullptr) {
@@ -4900,9 +4945,30 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
                 pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
             }
 
-            // round M: a chunk the cache could not lend: the whole batch leaves the memory and decode() runs it again
-            const bool again = pp_refused && status == GGML_STATUS_ALLOC_FAILED && !pp_pos0.empty();
-            for (int s = 0; again && s < LLAMA_MAX_SEQ; ++s) {
+            // round M (the 512k job): a chunk the cache could not lend: the chunks decoded before it stay (a recurrent
+            // state cannot go back to the batch's start), the chunk's own apply is undone (the recurrent cells'
+            // metadata put back, then its positions removed: attention cells and indexer keys), and decode() runs the
+            // batch's tokens after the first part again. The first part is a prefix of the batch when the batch is
+            // one sequence in position order (a prompt); otherwise the whole batch leaves the memory, as before,
+            // which a recurrent memory refuses: then the batch fails
+            bool again = pp_refused && status == GGML_STATUS_ALLOC_FAILED && !pp_pos0.empty();
+            uint32_t resume = 0;
+            if (again && !lm_used && n_tokens_prev > (int64_t) pp_off_tok) {
+                const auto & toks = batch_inp.tokens;
+                const uint32_t k = (uint32_t) (n_tokens_prev - pp_off_tok);
+                bool prefix = k < toks.size() && toks[0].seq_ids.size() == 1;
+                const llama_seq_id s0 = prefix ? *toks[0].seq_ids.begin() : 0;
+                for (size_t i = 0; prefix && i < toks.size(); ++i) {
+                    prefix = toks[i].seq_ids.size() == 1 && *toks[i].seq_ids.begin() == s0 &&
+                             (i == 0 || toks[i].pos[0] > toks[i - 1].pos[0]);
+                }
+                prefix = prefix && toks[k].pos[0] == pos_min[s0];
+                resume = prefix ? k : 0;
+            }
+            if (pp_ub && pp_recr != nullptr && !pp_test) {
+                pp_recr->meta_restore(pp_snap); // pp_test ran no apply: nothing to put back
+            }
+            for (int s = 0; again && resume == 0 && s < LLAMA_MAX_SEQ; ++s) {
                 pos_min[s] = std::min(pos_min[s], pp_pos0[s]);
             }
 
@@ -4913,10 +4979,22 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
 
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
-                memory->seq_rm(s, pos_min[s], -1);
+                if (!memory->seq_rm(s, pos_min[s], -1) && again) {
+                    LLAMA_LOG_ERROR("%s: the memory refused to remove them: the batch cannot run again\n", __func__);
+                    again = false;
+                }
             }
 
             if (again) {
+                pp_resume_tok = resume;
+                pp_resume_out = resume > 0 ? (uint32_t) (n_outputs_prev - pp_off_out) : 0;
+                pp_resume_ids.clear();
+                if (resume > 0) {
+                    const auto & out_ids = balloc->get_out_ids();
+                    for (uint32_t j = 0; j < pp_resume_out && j < out_ids.size(); ++j) {
+                        pp_resume_ids.push_back((int32_t) out_ids[j]);
+                    }
+                }
                 return LLAMA_DECODE_PP_AGAIN;
             }
 
@@ -4971,7 +5049,7 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
             float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
             if (n_outputs) {
-                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                GGML_ASSERT( n_outputs_prev + n_outputs <= pp_off_out + n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
             }
@@ -4993,7 +5071,7 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
                         float * embd_out = embd.data + n_outputs_prev*n_embd_out;
 
                         if (n_outputs) {
-                            GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                            GGML_ASSERT( n_outputs_prev + n_outputs <= pp_off_out + n_outputs_all);
                             GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
                             ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
                         }
@@ -5068,7 +5146,9 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
             GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
             GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
             const auto & batch_idxs = ubatch.data->batch_idxs;
-            embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+            for (const auto idx : batch_idxs) {
+                embd_batch_idxs.push_back(idx + pp_off_tok); // round M: the rest of a batch is indexed in the batch
+            }
         }
 
         if (has_samplers) {
@@ -5147,9 +5227,22 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
         }
     }
 
-    // set to total number of outputs in the batch, for use in llama_get_logits_ith
-    n_outputs = n_outputs_all;
+    // set to total number of outputs in the batch, for use in llama_get_logits_ith (round M: the first part's
+    // outputs too, when only the rest of a batch ran again)
+    n_outputs = pp_off_out + n_outputs_all;
 
+    // round M: the rest of a batch run again: the first part's outputs keep their rows, the rest's follow them, by
+    // token of the whole batch (one sequence in position order, so in order)
+    if (pp_off_tok > 0) {
+        auto & out_ids = balloc->get_out_ids();
+        GGML_ASSERT(out_ids.size() == (size_t) n_outputs_all && pp_off_ids.size() == (size_t) pp_off_out);
+        for (uint32_t j = 0; j < pp_off_out; ++j) {
+            output_ids[pp_off_ids[j]] = (int32_t) j;
+        }
+        for (uint32_t i = 0; i < n_outputs_all; ++i) {
+            output_ids[out_ids[i] + pp_off_tok] = (int32_t) (pp_off_out + i);
+        }
+    } else
     // set output mappings
     if (n_outputs > 0) {
         bool sorted_output = true;

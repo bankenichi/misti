@@ -698,6 +698,16 @@ private:
     bool                       pp_refused   = false;
     int32_t                    pp_again     = 0;
     int64_t                    pp_agains    = 0;
+    // round M (the 512k job): the run again keeps the chunks decoded before the refused one. decode_once sets
+    // pp_resume_tok/out (the batch's tokens decoded before the chunk, and their outputs) and pp_resume_ids (those
+    // outputs' tokens in the batch); decode() runs the tokens after them, and pp_off_tok/out place the rest's rows
+    // (outputs, next-token rows, layer inputs) after the first ones
+    uint32_t                   pp_resume_tok = 0;
+    uint32_t                   pp_resume_out = 0;
+    std::vector<int32_t>       pp_resume_ids;
+    uint32_t                   pp_off_tok    = 0;
+    uint32_t                   pp_off_out    = 0;
+    std::vector<int32_t>       pp_off_ids;    // the outputs of the batch's first part, by token (offsets included)
     static void *              pp_lend_cb(void * user_data, size_t size);
     void *                     pp_lend_bytes(size_t size);
     uint32_t                   pp_plan(uint32_t n_tokens_all, uint32_t n_outputs_all) const;
