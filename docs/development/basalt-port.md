@@ -3065,7 +3065,7 @@ greedy tokens of the gather (`ref`) on all four requests, r4 (9,387 tokens, past
 line engaged (the store at 128 ubatches and 1,280 layer passes; the grid on a k-pool count 16 times). `=2`
 (`pstore_f32`, Basalt's unrounded FP32) differs, as its rule does: r1 at token 13, r2 at 42, r3 at 26, r4 at 0; the
 KLD row that must decide it is not yet in a job (`m_decode2.bat` runs `kld16_pstore` for `=1` only). The ref arm ran
-in one launch (mcheck_7) and the store's arms in the next (mcheck_8, after the grid fix below, which without the
+in one launch (mcheck_7) and the store's arms in the next (mcheck_8, after the grid fix above, which without the
 elastic KV changes nothing), the same build otherwise. **Not run on the card**: `m_decode2.bat`'s `dec_pstore`,
 `stack_pstore` and `kld16_pstore` measure what it saves and hold it to the floor.
 
