@@ -2857,6 +2857,130 @@ Not yet answered: a pool growth inside a graph that the gate refuses still abort
 growth of ... does not fit the card`), since a graph cannot be run again from inside the backend; and speed was not
 measured with these builds, so what the margin and the 128-slot slack cost is not known.
 
+### Round M: the decode step (2026-12-19 and 20)
+
+Where round L's decode time went, read from its logs (the 512k job at build 7c8224f0f: the server's step timing; a
+diagnostic job at 5d89c6644: host timing and per-op timing), and what this round built for it. **Built and checked on
+the CPU only. Nothing in this section has run on the card**: its arms are in the round's single 512k job.
+
+**The decode call.** The server's step timing (`LLAMA_SERVER_STEP_TIMING`) splits a DFlash2 window into the drafter,
+the target's decode call (host time until the target's graph is queued) and the wait for its result. Per window, over
+each arm's requests:
+
+| arm (round L) | decode call, mean | over 50-step blocks | target wait, mean |
+|---|---|---|---|
+| 7 drafts a window, one 8-row graph (`df7_pack_rows_tap`) | 2.40 ms | 1.1-1.8 ms mid-request | 18.0 ms |
+| + the cumulative rule, no kept graphs (`..._cumulative`) | 9.58 ms | | |
+| + the kept verify and draft graphs (`..._cumulative_shape`) | 7.00 ms | 1.9-13.4 ms | 14.25 ms |
+
+In the kept-graphs arm the first block of each request is the high one (13.4, 6.9, 11.3 and 12.7 ms). The diagnostic
+job's host timing of the stack, per target decode call: with every graph reused (43 of 43 in a block) 1.4 ms (batch
+preparation 0.04, inputs 0.73, compute call 0.60, of which the MoE cache's begin 0.11 and the scheduler 0.49, outputs
+0.03); each verify graph built again adds 25-30 ms to its block (46 of 48 reused: a compute call of 1.17 ms on
+average; 38 of 46: 4.7 ms, and 2.8 ms of batch preparation from a scheduler reserve). Why the kept verify graphs were
+not reused, over the run: the hybrid memory's KV length 56 times (`mem_hybrid`: n_kv grew), no previous graph 48 (new
+or cleared entries), parameters 16, the k-pool count once. Three causes in the code:
+
+- **(a) The KV lengths are shapes.** ggml's graphs carry them padded to 256 cells (qwen4exp's k-pool count to 64
+  pools), so every 256 cells of growth fail each kept graph's reuse check: up to 8 kept graphs of about 3,000 nodes are
+  built, allocated and captured again.
+- **(b) A new sampler each request.** With backend sampling the server attaches a new sampler to the slot at each
+  request; `llama_set_sampler` then asks for a scheduler reserve, which clears the kept graphs, and the new sampler's
+  pointer fails the reuse check of the rest. The reserve itself costs about 130 ms of batch preparation.
+- **(c) The PLE input of a verify.** A 2-8-token verify's PLE input costs 0.44-1.2 ms a step against 0.04-0.15 ms for
+  one token: `take_unread` walked and hashed every row a prompt's read-ahead had left. (The k-pool input costs about
+  0.2 ms at 150k and grows with depth; not changed.)
+
+Basalt keeps one captured graph per verify window size and replays it with new inputs (`decode/verify/capture.cpp`,
+`execution.cpp`); its kernels read the KV lengths at run time, so a window's graph stays valid as the context grows and
+is captured again only when its session changes.
+
+**What was built** (hook features `decode-step`, `keep-sampler`, `ple-ahead-map`):
+
+- **`LLAMA_DECODE_KV_GRID=N`** (cells, rounded up to 256; on above 256). A ubatch of up to 16 tokens pads its KV
+  lengths (`n_kv` and the KV rows of every KV cache context) on a grid that follows the length: the largest
+  power-of-two multiple of 256 within 1/16 of the length, at most N, never past the cells the elastic KV has backed; a
+  QSA model's k-pool count the same way in pools (64 up to N / kpool), once that count reaches the top-k budget (the
+  fault below). A kept graph then lasts a grid's growth: past 64k with N = 4,096, 4,096 cells instead of 256. The grid
+  follows the length because a fixed one was measured and reverted: a 2,048-cell pad at a 1.2k-token conversation
+  removed the rebuilds (decode call 0.44 -> 0.26 ms) and raised the target wait 9.09 -> 9.45 ms with attention, the
+  indexer and its top-k over the masked cells (row D3 above). With the relative grid the masked cells a step reads stay
+  under 1/16 of the length, and below 8,192 cells (16 x 512) the grid is the 256-cell pad itself. Stderr at load
+  `llama_decode_step: KV grid: ON (at most N cells: ...)` or `OFF (<why>)`; the counter `llama_decode_step: KV grid: N
+  uses, N wider than the base pad, N steps, N on a k-pool count` at powers of two of the steps and of the k-pool uses,
+  and at exit (a use: a decode ubatch; wider: padded past the base pad; a step: a cache's length changed, which is when
+  the graphs that read it are built again).
+- **`LLAMA_SERVER_KEEP_SAMPLER=1`.** A request whose sampling equals the slot's last keeps the slot's backend sampler,
+  reset, instead of making a new one, and `llama_set_sampler` with the sampler already attached changes nothing (no
+  reserve; the kept graphs stay). A request with other sampling detaches the old sampler first. Stderr `server: keep
+  sampler: ON (...)` or `OFF (...)`; a line a request, `server: keep sampler: slot N kept (N kept, N made)` (or
+  `made`).
+- **The PLE read-ahead by row** (`ple-ahead-map`, under the existing `LLAMA_PLE_AHEAD`): the rows read ahead are a map
+  from row to ticket; `take_unread` looks the batch's rows up instead of walking every row left.
+- **`LLAMA_HOST_TIMING`'s decode-step line** per context: ubatches of 2-16 tokens and of one, with the memory's apply,
+  the upload wait, the inputs by class and the guard's time.
+
+**The fault, and its fix.** The first CPU check gave other tokens with the grid, from token 58 of its first request, on
+the QSA-ids path (`LLAMA_QSA_IDS=1`); the mask path was equal. The check: the pack on the CPU backend with the card
+hidden, the DFlash2 drafter with the cumulative rule and the kept graphs, backend sampling, greedy requests of 96
+tokens, a 1,024-cell grid; each arm against the same path without the switch, every switch's lines asserted (a harness
+script, not in the repo). The cause: the graph's top-k over the pools keeps min(pool count, budget) pools, the budget
+512 pools (a top-k of 2,048 cells over pools of 4). Below the budget it keeps every pool, so padding the count 64 ->
+256 changed k. The CPU top-k (`ggml_compute_forward_top_k_f32`) runs `std::partial_sort`, which is not stable and
+leaves its result unordered, so another k ordered tied scores another way; the ids path (`ggml_flash_attn_ext_rows`)
+sums its cells in list order, so the sum rounded another way. The mask path is exact under any padding: its attention
+loop skips the masked cells. At or past the budget, k is the budget with the grid and without, and the extra pools
+score -inf, which never enter the heap, so the picks are the same bits. The fix grids the pool count only there; the
+KV length is gridded at every depth.
+
+| CPU check | requests a launch | grid | result |
+|---|---|---|---|
+| 1 | 3 short (143, 39, 143 tokens) | fixed, 1,024 cells | `grid`, `grid_keep`: other tokens from token 58 of r1 |
+| 2, the fix | the same | the same | 6 arms, every request equal, every switch engaged |
+| 3, the fix | + r4, 3,510 tokens: past the budget | the same | every request equal; the k-pool count gridded (`grid`: 32 of 1,080 uses) |
+| 4, the relative grid | r4 of 9,387 tokens, `-c 12288` | 1,024 at most | every request equal, every switch engaged; padded past the base pad in 68 of 968 uses (`grid`), 158 of 1,054 (`grid_mask`) |
+
+The arms: `ref` (the QSA ids), `grid`, `keep`, `grid_keep` against it; `ref_mask` (the mask path), `grid_mask`
+against it. The kept-graph counters are host logic, the same on the card: in check 3, at the 128th verify use, the
+kept sampler had put 114 of them on a kept entry against 106 without it. What these checks do not cover on the card: the CUDA top-k's order of tied scores, and the CUDA attention
+kernel's split of a longer KV length, which can round the sum another way even on the mask path. The job's KLD arms at
+a decode's ubatch (`-ub 16`, the grid alone and with the QSA ids) measure it against the same 0.019 floor.
+
+The CPU tests of the features this round touches: `test-elastic-arena`, `test-moe-cache-loan` and
+`test-dflash2-vocab` pass; `test-moe-host` and `test-basalt-dense` skip without a device.
+
+**The ops that grow with depth.** Round L's op timing (`GGML_CUDA_OP_TIMING`, CUDA graphs off, which inflates a
+one-token graph to about 31 ms), ms per one-token graph:
+
+| op | mask path, shallow | mask path, 150k | QSA ids, shallow | QSA ids, 150k |
+|---|---|---|---|---|
+| FLASH_ATTN_EXT | 0.031 | 2.307 | 0.372 | 0.537 |
+| TOP_K | 0.241 | 0.752 | - | 0.794 |
+| GET_ROWS q8_0, 37,568 columns (the pooled keys' gather) | - | 0.581 | - | 0.582 |
+
+The mask path's growth matches its decode, 7.4 -> 10.6 ms a token; the ids path's, about 1.5 ms, its 7.8 -> 9.2. The
+depth-independent rest is led by the routed experts' NVFP4 products, HC_MIX and the 8-bit dense products. Basalt's
+counterparts of the growing ops read the cache in place: `qsa_block_scores` and `qsa_block_topk` (the indexer over the
+pooled keys and its selection), `qsa_dec_attn` (attention over the selected cells), `indexer_append`.
+
+**The repeat check.** Round L found that the hosted configuration does not repeat itself: the same 4.8k prompt twice in
+one launch parted at token 279 of 600. From the code (not measured): the hosted MoE op computes the experts that miss
+the card's cache on the host, with its own rounding of the activations (`native_quant_act` in `llama-moe-host.cpp`),
+and which experts are on the card at a step depends on when their uploads land, so the same request can take other
+arithmetic. Not changed. The job reads the prompt twice with every expert on the host through ggml (`-ot _exps=CPU`,
+no hosted op: expected equal) and twice on the default placement (expected to differ); reported, not gating.
+
+**The job.** The round's single 512k job (a local harness script, exit 6 when the script broke, 5 when a switch did
+not engage, 4 when a result is invalid, 0 when every arm held): the fit section's four arms unchanged; at the 512k
+daily configuration (a 150k read and decode at depth) the default, the QSA ids, the prompt-kernel stack, the decode
+switches alone and stacked (the grid, the kept sampler, both), the full stack with a DFlash2 column and an MTP column;
+two profile arms (op, host and step timing: the full stack's prompt read, and its decode at depth); the repeat check;
+KLD at 16k at `-ub 4096` and at a decode's ubatch (`-ub 16`, one 16k chunk: the default, the grid, the QSA ids, both);
+greedy equality against the default. Every arm asserts its switches' lines and counters. Basalt's row is round L's.
+
+Not yet answered: what the grid and the kept sampler save a step on the card, and whether the grid's KLD at `-ub 16`
+stays at the floor.
+
 ## Not yet ported
 
 - **Round B:** the adaptive tier with heat swaps and its bus budget (the card budget and the elastic KV are in, see
@@ -2919,8 +3043,11 @@ Slips, with their count:
   under ctest without the toolkit's bin folder on PATH, and four "System Error ... was not found" dialogs reached the
   desktop. Fixed by the launcher above.
 - Python read from standard input or written by a heredoc, against the rule (`python -`, a .py file only through the
-  editor): 5. None ran anything. The third had an empty script. The fourth (2026-12-14) was also empty; it hung on its
-  interpreter and was stopped. The fifth (2026-12-14) was a helper written by a heredoc, deleted unused.
+  editor): 8. None ran anything. The third had an empty script. The fourth (2026-12-14) was also empty; it hung on its
+  interpreter and was stopped. The fifth (2026-12-14) was a helper written by a heredoc, deleted unused. Round M (2026-12-19 and 20): the sixth and seventh
+  were empty `python -` heredocs (nothing ran); the eighth, a helper that edits four source lines, was written by a
+  heredoc and run. Three times more Python was given on the command line (`python -c`): an edit that failed its
+  own check, a read of a queue file and a print of a constant.
 - An opt-in switch measured while it never ran: 1. Row 4b's first job (its lm2 and lm4 arms and their KLD of 0) ran
   the piece order. The context's gate excluded models with per-layer embeddings without a line, and the MoE cache read
   the switch's variable on its own and widened its ring, so the arms measured the piece order with a wider ring and the

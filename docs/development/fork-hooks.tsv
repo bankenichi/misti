@@ -965,3 +965,25 @@ prompt-lend	src/llama-context.cpp	llama_context::decode	while \(ret == LLAMA_DEC
 prompt-lend	src/llama-context.cpp	llama_context::decode_once	return LLAMA_DECODE_PP_AGAIN;	1	required	after the batch's entries left the memory
 prompt-lend	src/llama-context.cpp	(file)	getenv\(\"LLAMA_PROMPT_LEND_TEST_REFUSE\"\)	1	required	a test's switch: the Nth chunk finds no loan, once
 prompt-lend	src/llama-moe-cache.cpp	(file)	stream_n_expert\(g\) - 128;	1	required	a loan leaves Basalt's 128 slots (plan_lend)
+decode-step	src/CMakeLists.txt	(file)	llama-decode-step\.cpp	1	required	round M: the decode step's switch LLAMA_DECODE_KV_GRID
+decode-step	src/llama-kv-cache.cpp	(file)	#include "llama-decode-step\.h"	1	required	
+decode-step	src/llama-kv-cache.cpp	(file)	llama_decode_kv_grid\(ubatches\[i_cur\]\.n_tokens\)	1	required	apply(): a decode-sized ubatch's n_kv on the grid, within the backed cells
+decode-step	src/llama-kv-cache.cpp	(file)	llama_decode_kv_grid_pad\(n_kv, 256, g, cap\)	1	required	the grid follows the length: a power-of-two multiple of 256 within 1/16 of it, at most the switch's cells
+decode-step	src/llama-memory-hybrid-idx.cpp	(file)	#include "llama-decode-step\.h"	1	required	
+decode-step	src/llama-memory-hybrid-idx.cpp	(file)	llama_decode_kv_grid\(ubatch\.n_tokens\); g > 0 && kpool_pad\(st\.n_pool_ub\) >= n_top	1	required	kpool_build_state: the pool count on the grid only at or past the top-k budget (the ids path's picks stay the same bits)
+decode-step	src/llama-memory-hybrid-idx.cpp	(file)	st\.n_pool_g > 0 \? st\.n_pool_g : kpool_pad\(st\.n_pool_ub\)	1	required	get_n_kpool: the graph's pool count
+decode-step	src/llama-memory-hybrid-idx.h	(file)	get_kpool_top\(\)	1	required	the top-k budget in pools
+decode-step	src/llama-context.cpp	(file)	#include "llama-decode-step\.h"	1	required	
+decode-step	src/llama-context.cpp	(file)	llama_decode_step_announce\(\);	1	required	the ON / OFF line at load
+decode-step	src/llama-context.cpp	(file)	llama_decode_step_report\(true\);	1	required	the uses counter at exit
+decode-step	src/llama-context.cpp	(file)	decode step: %d ubatches of 2-16	1	required	LLAMA_HOST_TIMING's decode-step line: memory apply, upload wait, inputs, guard
+decode-step	src/llama-context.h	(file)	apply_dec_ms	1	required	host_timing's decode-step fields
+keep-sampler	src/llama-context.cpp	(file)	it->second == sampler	1	required	set_sampler: the same sampler again changes nothing (no reserve, the kept graphs stay)
+keep-sampler	tools/server/server-context.cpp	(file)	#include "server-keep-sampler\.h"	1	required	round M: LLAMA_SERVER_KEEP_SAMPLER
+keep-sampler	tools/server/server-context.cpp	(file)	keep_sampler\.init\(	1	required	the ON / OFF line
+keep-sampler	tools/server/server-context.cpp	(file)	keep_sampler\.keep\(	1	required	launch_slot_with_task: the same sampling keeps the slot's sampler, reset
+keep-sampler	tools/server/server-context.cpp	(file)	keep_sampler\.drop\(ctx_tgt, slot\.id\)	2	required	a new sampler or none detaches the old one first
+keep-sampler	tools/server/server-context.cpp	(file)	keep_sampler\.done\(	1	required	the counter line a request
+keep-sampler	tools/server/server-context.cpp	(file)	if \(!server_keep_sampler_on\(\)\)	1	required	server_slot::reset leaves the kept sampler attached
+ple-ahead-map	src/models/models.h	(file)	std::unordered_map<int32_t, uint64_t>\s+pf_rows;	1	required	round M: the rows read ahead by row
+ple-ahead-map	src/models/qwen4exp.cpp	(file)	pf_rows\.try_emplace\(	1	required	prefetch_next keeps a row's first ticket; take_unread looks rows up

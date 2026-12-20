@@ -18,7 +18,9 @@ struct decode_grid_state {
     const char * why = "";   // the OFF reason
 
     std::atomic<uint64_t> n_uses  {0};
+    std::atomic<uint64_t> n_wider {0}; // uses padded past the base pad
     std::atomic<uint64_t> n_steps {0};
+    std::atomic<uint64_t> n_pool  {0}; // uses on a k-pool count
 
     // the last KV length per cache (a target's KV, its indexer cache, a drafter's KV, ...)
     std::mutex mtx;
@@ -57,17 +59,28 @@ uint32_t llama_decode_kv_grid(uint32_t n_tokens) {
     return n_tokens > 0 && n_tokens <= LLAMA_DECODE_KV_GRID_TOKENS ? st.cells : 0;
 }
 
-uint32_t llama_decode_kv_grid_pad(uint32_t n, uint32_t g, uint32_t cap) {
-    if (g == 0) {
+uint32_t llama_decode_kv_grid_pad(uint32_t n, uint32_t g_min, uint32_t g_max, uint32_t cap) {
+    if (g_max == 0 || g_min == 0) {
         return n;
     }
-    const uint64_t p = GGML_PAD((uint64_t) n, (uint64_t) g);
+    uint32_t g = g_min;
+    while (g < g_max && 2ull*g <= n / LLAMA_DECODE_KV_GRID_FRACTION) {
+        g *= 2;
+    }
+    g = std::min(g, g_max); // g_max (the switch's cells, a multiple of 256) need not be a power of two
+    const uint64_t p = ((uint64_t) n + g - 1) / g * g;
     return std::max<uint32_t>(n, (uint32_t) std::min<uint64_t>(p, cap));
 }
 
-void llama_decode_kv_grid_count(const void * owner, uint32_t n_kv) {
+void llama_decode_kv_grid_count(const void * owner, uint32_t n_kv, bool wider, bool pool) {
     auto & st = grid_state();
     st.n_uses.fetch_add(1, std::memory_order_relaxed);
+    if (wider) {
+        st.n_wider.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (pool && is_pow2(st.n_pool.fetch_add(1, std::memory_order_relaxed) + 1)) {
+        llama_decode_step_report(false);
+    }
 
     bool step = false;
     {
@@ -100,8 +113,9 @@ void llama_decode_step_announce() {
         const auto & st = grid_state();
         // stderr: a server's log hides the library's info lines
         if (st.cells > 0) {
-            fprintf(stderr, "llama_decode_step: KV grid: ON (%u cells: the KV lengths of a ubatch of up to %u tokens "
-                "padded to it, not to 256)\n", st.cells, LLAMA_DECODE_KV_GRID_TOKENS);
+            fprintf(stderr, "llama_decode_step: KV grid: ON (at most %u cells: the KV lengths of a ubatch of up to %u "
+                "tokens padded to the largest power-of-two multiple of 256 within 1/%u of the length, not to 256)\n",
+                st.cells, LLAMA_DECODE_KV_GRID_TOKENS, LLAMA_DECODE_KV_GRID_FRACTION);
         } else {
             fprintf(stderr, "llama_decode_step: KV grid: OFF (%s)\n", st.why);
         }
@@ -119,7 +133,8 @@ void llama_decode_step_report(bool at_exit) {
     if (at_exit && exit_done.exchange(true)) {
         return;
     }
-    fprintf(stderr, "llama_decode_step: KV grid: %llu uses, %llu steps%s\n",
-        (unsigned long long) st.n_uses.load(), (unsigned long long) st.n_steps.load(), at_exit ? " (at exit)" : "");
+    fprintf(stderr, "llama_decode_step: KV grid: %llu uses, %llu wider than the base pad, %llu steps, %llu on a k-pool "
+        "count%s\n", (unsigned long long) st.n_uses.load(), (unsigned long long) st.n_wider.load(),
+        (unsigned long long) st.n_steps.load(), (unsigned long long) st.n_pool.load(), at_exit ? " (at exit)" : "");
     fflush(stderr);
 }

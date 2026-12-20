@@ -794,13 +794,19 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
 
-    // fork (round M, LLAMA_DECODE_KV_GRID): a decode-sized ubatch's pool count on the grid (grid / kpool pools); the
-    // pools past those of the ubatch's sequences are padding, as kpool_pad's are
+    // fork (round M, LLAMA_DECODE_KV_GRID): a decode-sized ubatch's pool count on a grid that follows the count (64
+    // pools up to grid / kpool, llama_decode_kv_grid_pad); the pools past those of the ubatch's sequences are padding,
+    // as kpool_pad's are. Only once the pool count reaches the top-k budget: below it the graph's top-k keeps all
+    // n_pool pools, so a wider count changes k, and the ids path sums its picks in top-k order (partial_sort orders
+    // tied scores by k); at or past it k is the budget with the grid or without, and the extra pools are invisible
+    // (-inf), which never enter the heap, so the picks are the same bits
     st.n_pool_g = 0;
-    if (const uint32_t g = llama_decode_kv_grid(ubatch.n_tokens); g > 0) {
+    const uint32_t n_top = mem->get_kpool_top();
+    if (const uint32_t g = llama_decode_kv_grid(ubatch.n_tokens); g > 0 && kpool_pad(st.n_pool_ub) >= n_top) {
         const uint32_t gp = std::max<uint32_t>(64u, GGML_PAD(g / kpool, 64u));
-        st.n_pool_g = llama_decode_kv_grid_pad(kpool_pad(st.n_pool_ub), gp, kpool_pad(n_pool_max));
-        llama_decode_kv_grid_count(mem, st.n_pool_g);
+        const uint32_t n_base = kpool_pad(st.n_pool_ub);
+        st.n_pool_g = llama_decode_kv_grid_pad(n_base, 64, gp, kpool_pad(n_pool_max));
+        llama_decode_kv_grid_count(mem, st.n_pool_g, st.n_pool_g > n_base, true);
     }
 }
 
