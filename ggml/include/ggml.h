@@ -474,6 +474,8 @@ extern "C" {
         GGML_OP_GDN_COMMIT, // appended last so the existing op numbers do not move
         GGML_OP_GDN_WINDOW,
 
+        GGML_OP_QSA_SELECT, // fork (round M): appended last so the existing op numbers do not move
+
         GGML_OP_COUNT,
     };
 
@@ -2906,6 +2908,34 @@ extern "C" {
             float                 eps,
             bool                  silu_gate,
             bool                  keep);
+
+    // fork (round M): Basalt's QSA prompt selection as one op (models/qwen4exp/kernels/qsa_select.hpp): the indexer's
+    // block scores, the top-k and each token's cell list.
+    //   q:          f32 [idx_dim, n_idx_head, n_tokens], contiguous: the indexer queries, normed and rotated
+    //   pooled:     f32 [idx_dim, 1, n_pool], contiguous: the pooled key of each block of kpool cells
+    //   pool_range: f32 [2, n_tokens]: the token's visible pools, p0 + (nv - 1)/2 and nv (pools p0 .. p0 + nv - 1)
+    //   pool_idxs:  i32 [kpool, n_pool]: each pool's member cells, oldest first
+    //   tail_idxs:  i32 [kpool - 1, n_tokens]: the cells of the token's incomplete block, its own first
+    // A cell outside [0, n_kv) is no cell. A block scores sum_h relu(q_h . pooled); width = min(n, top_k + kpool - 1)
+    // of the token's n cells are kept: the tail cells, the best (width - tail)/kpool blocks rounded up (ties to the lower
+    // pool), the worst kept one giving only its first cells. Basalt's rule (qsa_topk_part.cu).
+    // result: i32 [n_list, n_tokens], n_list >= top_k + kpool - 1: the kept cells, the blocks' in pool order then the
+    // tail's oldest first, -1 for the rest
+    GGML_API struct ggml_tensor * ggml_qsa_select(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * pooled,
+            struct ggml_tensor  * pool_range,
+            struct ggml_tensor  * pool_idxs,
+            struct ggml_tensor  * tail_idxs,
+            int                   n_kv,
+            int                   top_k,
+            int                   n_list);
+
+    // the attention mask of a ggml_qsa_select result: f16 [n_list, 1, 1, n_tokens], 0 for a cell, -inf for -1
+    GGML_API struct ggml_tensor * ggml_qsa_select_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids);
 
     // top-k sparse attention mask: keep the mask cells of the live picks and the extra cells, set the rest to -inf
     //

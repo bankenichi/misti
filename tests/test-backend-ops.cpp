@@ -20,6 +20,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "../src/llama-factored.h" // the binary-factor expert graph, as the model builds it (test_factor_experts)
+#include "test-qsa-select-problem.h" // fork (round M): ggml_qsa_select's inputs as the qwen4exp graph builds them
 
 #include <algorithm>
 #include <atomic>
@@ -12988,6 +12989,230 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     }
 };
 
+// fork (round M of the Basalt port): the cell-ids QSA attention of a prompt as build_attn_mha builds it for
+// LLAMA_QSA_IDS: ggml_flash_attn_ext_rows over a q8_0 cache, 16 query heads over 2 KV heads of 256, scale 1/16, one list
+// a query, a 0 / -inf mask cast from the log of a clamp (the producer the CUDA switch qsarows takes). With
+// GGML_CUDA_BASALT_ON=qsarows CUDA runs it on Basalt's block-union kernel and its split-D fallback reading the q8_0 rows
+// in place (ggml-cuda/basalt-qsa-rows.cu); without, on FlashAttention. The tiles of eight queries alternate: an even
+// tile's queries share most of their cells in whole 4-cell blocks (a union of at most 1,280 blocks: the union kernel),
+// an odd tile's queries draw them apart (the union passes the cap: split-D). Some cells are listed but masked, the lists
+// end with padding, and one query has no live cell.
+struct test_qsa_rows : public test_case {
+    const int64_t n_cells; // cells of the cache
+    const int64_t n_list;  // list entries a query
+    const int64_t n_q;     // queries
+    const ggml_type type_KV;
+
+    std::vector<int32_t> rows;
+    std::vector<float>   live;
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_cells, n_list, n_q, type_KV);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_qsa_rows(int64_t n_cells = 16384, int64_t n_list = 2304, int64_t n_q = 64, ggml_type type_KV = GGML_TYPE_Q8_0)
+        : n_cells(n_cells), n_list(n_list), n_q(n_q), type_KV(type_KV) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hs = 256, n_head_kv = 2, n_head = 16;
+
+        // q as build_attn_mha views it: [hs, n_head, n_q] split into one stream a token, then permuted
+        ggml_tensor * q0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hs, n_head, n_q);
+        ggml_set_name(q0, "q");
+        ggml_tensor * q = ggml_view_4d(ctx, q0, hs, n_head, 1, n_q, q0->nb[1], q0->nb[2], q0->nb[2], 0);
+        q = ggml_permute(ctx, q, 0, 2, 1, 3);
+
+        // the cache [hs, n_head_kv, n_cells] as the K/V views [hs, n_cells, n_head_kv]
+        ggml_tensor * k0 = ggml_new_tensor_3d(ctx, type_KV, hs, n_head_kv, n_cells);
+        ggml_tensor * v0 = ggml_new_tensor_3d(ctx, type_KV, hs, n_head_kv, n_cells);
+        ggml_set_name(k0, "k0");
+        ggml_set_name(v0, "v0");
+        ggml_tensor * k = ggml_permute(ctx, k0, 0, 2, 1, 3);
+        ggml_tensor * v = ggml_permute(ctx, v0, 0, 2, 1, 3);
+
+        // the mask as build_qsa_ids makes it: 1 for a live entry, 0 otherwise -> 0 / -inf
+        ggml_tensor * lv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_list, n_q);
+        ggml_set_name(lv, "live");
+        ggml_tensor * m = ggml_cast(ctx, ggml_log(ctx, ggml_clamp(ctx, lv, 0.0f, 1.0f)), GGML_TYPE_F16);
+        m = ggml_reshape_4d(ctx, m, n_list, 1, 1, n_q);
+
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_list, n_q);
+        ggml_set_name(r, "r");
+
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/16.0f, 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x5153);
+        const int64_t n_blocks = n_cells/4;
+        const int64_t width    = std::min<int64_t>(n_list, 2051);
+
+        rows.assign(n_list*n_q, -1);
+        live.assign(n_list*n_q, 0.0f);
+        std::vector<int32_t> order(std::max<int64_t>(n_cells, n_blocks));
+        std::vector<int32_t> shared;
+        for (int64_t qi = 0; qi < n_q; ++qi) {
+            const int64_t tile = qi/8;
+            int32_t * rq = rows.data() + qi*n_list;
+            float   * lq = live.data() + qi*n_list;
+            if (qi == 5) {
+                continue; // no live cell
+            }
+            std::vector<int32_t> cells;
+            if (tile % 2 == 0) {
+                if (qi % 8 == 0) {
+                    // the tile's blocks: 480 random whole blocks
+                    for (int64_t b = 0; b < n_blocks; ++b) {
+                        order[b] = (int32_t) b;
+                    }
+                    std::shuffle(order.begin(), order.begin() + n_blocks, gen);
+                    shared.assign(order.begin(), order.begin() + std::min<int64_t>(480, n_blocks));
+                }
+                for (size_t j = 0; j < shared.size(); ++j) {
+                    if ((j + qi) % 13 == 0) {
+                        continue; // each query leaves out some of the tile's blocks
+                    }
+                    for (int32_t c = 0; c < 4; ++c) {
+                        cells.push_back(shared[j]*4 + c);
+                    }
+                }
+            } else {
+                for (int64_t c = 0; c < n_cells; ++c) {
+                    order[c] = (int32_t) c;
+                }
+                std::shuffle(order.begin(), order.begin() + n_cells, gen);
+                const int64_t n_used = std::min<int64_t>(n_cells, width - (qi*37) % 700);
+                cells.assign(order.begin(), order.begin() + n_used);
+            }
+            cells.resize(std::min<int64_t>((int64_t) cells.size(), width));
+            std::shuffle(cells.begin(), cells.end(), gen);
+            // the list: the cells with a padding entry every 7th slot, then padding; every 11th cell masked
+            int64_t at = 0;
+            for (size_t j = 0; j < cells.size() && at < n_list; ++j) {
+                if (at % 7 == 6 && at + 1 < n_list && (int64_t) (cells.size() - j) < n_list - at - 1) {
+                    ++at; // a padding entry inside the list
+                }
+                rq[at] = cells[j];
+                lq[at] = j % 11 == 3 ? 0.0f : 1.0f;
+                ++at;
+            }
+        }
+
+        // the tiles take the paths they are drawn for: an even tile's union of live blocks within the cap of 1,280,
+        // an odd tile's past it (a cache of 1,280 blocks or fewer keeps every tile within)
+        std::vector<char> seen(n_blocks + 1);
+        for (int64_t t0 = 0; t0 < n_q; t0 += 8) {
+            std::fill(seen.begin(), seen.end(), 0);
+            int64_t n_union = 0;
+            for (int64_t qi = t0; qi < std::min<int64_t>(n_q, t0 + 8); ++qi) {
+                for (int64_t i = 0; i < n_list; ++i) {
+                    const int32_t c = rows[qi*n_list + i];
+                    if (c >= 0 && live[qi*n_list + i] != 0.0f && !seen[c/4]) {
+                        seen[c/4] = 1;
+                        ++n_union;
+                    }
+                }
+            }
+            GGML_ASSERT(n_blocks <= 1280 || (n_union <= 1280) == ((t0/8) % 2 == 0));
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) {
+                continue;
+            }
+            if (strcmp(t->name, "r") == 0) {
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "live") == 0) {
+                ggml_backend_tensor_set(t, live.data(), 0, live.size()*sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// fork (round M): GGML_OP_QSA_SELECT, Basalt's QSA prompt selection (ggml_qsa_select) against the CPU reference, and its
+// mask form. The cell lists must match entry for entry: err counts the entries that differ. Integer queries and keys,
+// so the card's BF16 scorer sums them exactly and the ties resolve to the lower block on both (test-qsa-select-problem.h).
+struct test_qsa_select : public test_case {
+    const int64_t n_cells0; // cells of the ubatch's first sequence
+    const int64_t n_cells1; // of its second (0: one sequence)
+    const int64_t n_tok;    // tokens a sequence, the newest of its cells
+    const bool    mask;     // the mask form of the result
+
+    qsa_select_problem p;
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_cells0, n_cells1, n_tok, mask);
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        size_t bad = 0;
+        for (size_t i = 0; i < n; ++i) {
+            bad += a[i] != b[i] && !(std::isinf(a[i]) && std::isinf(b[i]) && std::signbit(a[i]) == std::signbit(b[i]));
+        }
+        return (double) bad;
+    }
+
+    test_qsa_select(int64_t n_cells0 = 9001, int64_t n_cells1 = 0, int64_t n_tok = 40, bool mask = false)
+        : n_cells0(n_cells0), n_cells1(n_cells1), n_tok(n_tok), mask(mask) {
+        std::vector<int64_t> cells = { n_cells0 };
+        if (n_cells1 > 0) {
+            cells.push_back(n_cells1);
+        }
+        p = qsa_select_make(cells, n_tok, 0x51e1u + (uint32_t) n_cells0, true);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, p.idx_dim, p.n_head, p.n_tokens);
+        ggml_tensor * pooled = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, p.idx_dim, 1, p.n_pool);
+        ggml_tensor * range  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, p.n_tokens);
+        ggml_tensor * pidx   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, p.kpool, p.n_pool);
+        ggml_tensor * tail   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, p.kpool - 1, p.n_tokens);
+        ggml_set_name(q, "q");
+        ggml_set_name(pooled, "pooled");
+        ggml_set_name(range, "range");
+        ggml_set_name(pidx, "pidx");
+        ggml_set_name(tail, "tail");
+
+        ggml_tensor * out = ggml_qsa_select(ctx, q, pooled, range, pidx, tail, (int) p.n_kv, (int) p.top_k, (int) p.n_list);
+        if (mask) {
+            out = ggml_qsa_select_mask(ctx, out);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name == "q") {
+                ggml_backend_tensor_set(t, p.q.data(), 0, ggml_nbytes(t));
+            } else if (name == "pooled") {
+                ggml_backend_tensor_set(t, p.pooled.data(), 0, ggml_nbytes(t));
+            } else if (name == "range") {
+                ggml_backend_tensor_set(t, p.range.data(), 0, ggml_nbytes(t));
+            } else if (name == "pidx") {
+                ggml_backend_tensor_set(t, p.pool_idxs.data(), 0, ggml_nbytes(t));
+            } else if (name == "tail") {
+                ggml_backend_tensor_set(t, p.tail_idxs.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with an indexed bias: mask[key, query] += bias[bias_idxs[key, query], head, query]
 struct test_flash_attn_ext_bias_indexed : public test_case {
     const int64_t hs;
@@ -18428,6 +18653,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 8, 2, 8192, 1280, nb, n_slices, GGML_TYPE_Q8_0));
         }
     }
+    // fork (round M): the cell-ids QSA attention of a prompt (CUDA with GGML_CUDA_BASALT_ON=qsarows: Basalt's union
+    // kernel on q8_0 rows; a tail tile of 5 queries; a cache whose last block is incomplete)
+    test_cases.emplace_back(new test_qsa_rows(16384, 2304, 64));
+    test_cases.emplace_back(new test_qsa_rows(4099, 2304, 37));
+    test_cases.emplace_back(new test_qsa_rows(65536, 2304, 24));
+    // fork (round M): a prompt's QSA selection (CUDA: Basalt's BF16 scorer and partitioned top-k): one sequence past the
+    // top-k, two sequences (the second's pools after the first's, its own cells fewer than the top-k), a short one (all
+    // cells), one past a top-k partition, one of several score windows, and the mask form
+    test_cases.emplace_back(new test_qsa_select(9001, 0, 40));
+    test_cases.emplace_back(new test_qsa_select(3001, 1801, 24));
+    test_cases.emplace_back(new test_qsa_select(1201, 0, 17));
+    test_cases.emplace_back(new test_qsa_select(70001, 0, 33));
+    test_cases.emplace_back(new test_qsa_select(150001, 0, 200));
+    test_cases.emplace_back(new test_qsa_select(3001, 1801, 24, true));
     // decode: one token per slice, non-f16 K/V take the vec kernel
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (int64_t n_slices : {1, 3, 8}) {

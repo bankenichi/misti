@@ -816,6 +816,47 @@ hcprompt	src/models/qwen4exp.cpp	llama_model_qwen4exp::graph::build_hc_mix_fused
 hcprompt	src/models/qwen4exp.cpp	llama_model_qwen4exp::graph::hc_flush	ggml_cast\(ctx0, res_hc, GGML_TYPE_F32\)	1	required	the chain ends in F32 before anything reads the streams
 hcprompt	src/models/qwen4exp.cpp	(file)	hc_plane_in_place\(tap\)	1	required	the block tap copies a plane the next read overwrites
 hcprompt	tests/test-hc-mix.cpp	(file)	\btest_bf16\(	2	required	the form against the unfused ops and its in-place chain
+qsarows	ggml/src/ggml-cuda/basalt-wgemm.cu	k_basalt_sw	"qsarows"	1	required	the switch's name
+qsarows	ggml/src/ggml-cuda/basalt-wgemm.cuh	(file)	\bGGML_CUDA_BASALT_SW_QSAROWS\b	1	required	the switch's entry
+qsarows	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_compute_forward	ggml_cuda_basalt_qsa_rows\(ctx, dst\)	1	required	the cell-ids QSA attention (ggml_flash_attn_ext_rows) on Basalt's block-union kernel, q8_0 read in place
+qsarows	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	ggml_basalt_target\(ggml-basalt-qsa-rows 	1	required	the q8_0 union kernels' target
+qsarows	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	list\(APPEND _basalt_targets ggml-basalt-qsa-select ggml-basalt-qsa-rows\)	1	required	round M's targets linked into ggml-cuda
+qsarows	ggml/src/ggml-cuda/basalt-qsa-rows.cu	ggml_cuda_basalt_qsa_rows	ggml_basalt_glue::qsa_rows_q80\(	1	required	the kernels
+qsarows	ggml/src/ggml-cuda/basalt-qsa-rows.cu	ggml_cuda_basalt_qsa_rows	ggml_cuda_basalt_sw_use\(GGML_CUDA_BASALT_SW_QSAROWS	1	required	the use counter
+qsarows	ggml/src/ggml-cuda/basalt-qsa-rows.cu	ggml_cuda_basalt_qsa_rows	ggml_cuda_basalt_sw_on\(cc, GGML_CUDA_BASALT_SW_QSAROWS\)	1	required	opt-in: GGML_CUDA_BASALT_ON names it
+qsarows	tests/test-backend-ops.cpp	(file)	\btest_qsa_rows\(	3	required	the card comparison cases (the union and split-D kernels against the CPU)
+qsaselect	ggml/src/ggml-cuda/basalt/CMakeLists.txt	(file)	ggml_basalt_target\(ggml-basalt-qsa-select 	1	required	Basalt's prompt selection (qsa_select.cu, qsa_topk_part.cu, qsa_select_wide.cu), unchanged
+qsaselect	ggml/include/ggml.h	(file)	\bGGML_OP_QSA_SELECT\b	1	required	the QSA prompt selection as one op (round M, the prompt read)
+qsaselect	ggml/include/ggml.h	(file)	\bggml_qsa_select\(	1	required	
+qsaselect	ggml/include/ggml.h	(file)	\bggml_qsa_select_mask\(	1	required	the selection's F16 mask for the cell-ids attention
+qsaselect	ggml/src/ggml.c	(file)	"QSA_SELECT"	1	required	the op name
+qsaselect	ggml/src/ggml.c	ggml_qsa_select	GGML_OP_QSA_SELECT	1	required	
+qsaselect	ggml/src/ggml.c	ggml_qsa_select_mask	GGML_OP_QSA_SELECT	1	required	
+qsaselect	ggml/src/ggml-cpu/ggml-cpu.c	ggml_compute_forward	case GGML_OP_QSA_SELECT	1	required	
+qsaselect	ggml/src/ggml-cpu/ggml-cpu.c	ggml_get_n_tasks	GGML_OP_QSA_SELECT	1	required	
+qsaselect	ggml/src/ggml-cpu/ops.h	(file)	\bggml_compute_forward_qsa_select\b	1	required	
+qsaselect	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_qsa_select	\bqsa_select_order_bits\(	1	required	the CPU reference (Basalt's keys, rule and cell order in FP32)
+qsaselect	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_compute_forward	ggml_cuda_basalt_qsa_select\(ctx, dst\)	1	required	the op on Basalt's selection kernels
+qsaselect	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op	ggml_cuda_basalt_qsa_select_supported\(op, dev_ctx->device\)	1	required	CUDA takes the op where Basalt's targets are built (GGML_CUDA_BASALT_OFF=qsaselect refuses it)
+qsaselect	ggml/src/ggml-cuda/basalt-wgemm.cuh	(file)	\bggml_cuda_basalt_qsa_select\(	1	required	
+qsaselect	ggml/src/ggml-cuda/basalt-qsa-select.cu	ggml_cuda_basalt_qsa_select	bk::qsa_block_scores_bf16\(	1	required	Basalt's BF16 block scorer
+qsaselect	ggml/src/ggml-cuda/basalt-qsa-select.cu	ggml_cuda_basalt_qsa_select	bk::qsa_block_topk_part\(	1	required	Basalt's partitioned radix top-k
+qsaselect	ggml/src/ggml-cuda/basalt-qsa-select.cu	ggml_cuda_basalt_qsa_select	basalt_qsa_sel_count\(	1	required	the use counter
+qsaselect	ggml/src/ggml-cuda/basalt-qsa-select.cu	ggml_cuda_basalt_qsa_select_supported	ggml_cuda_basalt_on\(cc, "qsaselect"\)	1	required	on where built; GGML_CUDA_BASALT_OFF names it to refuse
+qsaselect	ggml/src/ggml-cuda/basalt-qsa-select.cu	ggml_cuda_basalt_qsa_select_supported	basalt_qsa_sel_announce\(	1	required	the ON/OFF line
+qsaselect	ggml/src/ggml-cuda/basalt-qsa-rows.cu	basalt_qsa_rows_mask_binary	GGML_OP_QSA_SELECT	1	required	qsarows reads the op's mask as a binary mask
+qsaselect	src/llama-cparams.h	(file)	\bqsa_select\b	1	required	
+qsaselect	src/llama-graph.h	(file)	\bLLM_FUSED_OP_QSA_SELECT\b	1	required	
+qsaselect	src/llama-graph.h	(file)	\bqsa_select_layers\b	1	required	
+qsaselect	src/llama-context.cpp	(file)	\bllm_fused_op_qsa_select_probe\b	2	required	the op is probed like the fused ops
+qsaselect	src/llama-context.cpp	(file)	"LLAMA_QSA_SELECT"	1	required	the graph's switch
+qsaselect	src/llama-context.cpp	(file)	\bqsa_select_count\(	2	required	the use counter (definition and call)
+qsaselect	src/models/qwen4exp.cpp	(file)	\bggml_qsa_select\(	1	required	a prompt ubatch's selection (build_qsa_ids)
+qsaselect	src/models/qwen4exp.cpp	(file)	\bggml_qsa_select_mask\(	1	required	
+qsaselect	tests/test-backend-ops.cpp	(file)	\bnew test_qsa_select\(	6	required	the card against the CPU reference
+qsaselect	tests/CMakeLists.txt	(file)	test-qsa-select\.cpp	1	required	the CPU reference against a brute force of Basalt's rule
+qsaselect	tests/test-backend-ops.cpp	(file)	#include "test-qsa-select-problem\.h"	1	required	the shared problem builder (also included by tests/test-qsa-select.cpp)
+cuda-op-timing	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_op_timing	"GGML_CUDA_OP_TIMING_NAMES"	1	required	round M: the key also names the node (its name without the layer suffix)
 draft-ctx-rows	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_get_rows	ggml_compute_forward_get_rows_i8\(	1	required	the CPU gather of I8 rows (a draft head's context rows read from the target's int8 head)
 draft-ctx-rows	ggml/src/ggml-cuda/getrows.cu	ggml_cuda_get_rows_switch_src0_type	\(const int8_t \*\) src0_d	1	required	the CUDA gather of I8 rows
 draft-ctx-rows	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_GET_ROWS	GGML_TYPE_I8	1	required	CUDA takes the I8 gather (else the scheduler moves the target's head to the CPU)

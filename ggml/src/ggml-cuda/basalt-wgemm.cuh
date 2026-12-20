@@ -31,6 +31,7 @@ enum ggml_cuda_basalt_sw {
     GGML_CUDA_BASALT_SW_Q8PROMPT, // row 1: the int8 projections of a prompt on Basalt's per-32 Q8 GEMM
     GGML_CUDA_BASALT_SW_QSAUNION, // row 2: QSA prompt attention on Basalt's block-union kernel (basalt-qsa.cu)
     GGML_CUDA_BASALT_SW_HCPROMPT, // row 3: the prompt's hyper-connection reads with the residual in BF16 (basalt-hc.cu)
+    GGML_CUDA_BASALT_SW_QSAROWS,  // round M: the cell-ids QSA attention on the block-union kernel, q8_0 read in place (basalt-qsa-rows.cu)
     GGML_CUDA_BASALT_SW_COUNT,
 };
 
@@ -38,6 +39,17 @@ enum ggml_cuda_basalt_sw {
 // Basalt's block-union prompt attention, when qsaunion is on and the node has the kernel's shapes. False: the node is
 // not taken (nothing launched) and ggml-cuda's FlashAttention runs it.
 bool ggml_cuda_basalt_qsa_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// Round M (basalt-qsa-rows.cu): a FLASH_ATTN_EXT over per-query cell lists (ggml_flash_attn_ext_rows) on Basalt's
+// block-union prompt kernel with q8_0 K and V read in place, when qsarows is on and the node has the kernel's shapes.
+// False: nothing launched, ggml-cuda's FlashAttention runs the node.
+bool ggml_cuda_basalt_qsa_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// Round M (basalt-qsa-select.cu): GGML_OP_QSA_SELECT on Basalt's prompt selection (qsa_block_scores_bf16,
+// qsa_block_topk_part), and its mask form. The op exists only where the context's switch builds it (LLAMA_QSA_SELECT).
+// The first support check on a device prints "ggml_cuda_basalt: qsaselect ON on device D: ..." or "OFF ... (reason)".
+bool ggml_cuda_basalt_qsa_select_supported(const ggml_tensor * op, int device);
+void ggml_cuda_basalt_qsa_select(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_basalt_sw_on(int cc, ggml_cuda_basalt_sw sw);
 
