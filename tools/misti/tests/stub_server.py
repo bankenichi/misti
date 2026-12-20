@@ -12,6 +12,7 @@ Standard library only. Written by an AI agent (Claude).
 from __future__ import annotations
 
 import json
+import os
 import random
 import sys
 import threading
@@ -121,6 +122,13 @@ def main():
     n_slots = int(arg(argv, ["-np", "--parallel"], "1"))
     n_ctx = int(arg(argv, ["-c", "--ctx-size"], "4096"))
     alias = arg(argv, ["--alias", "-a"], "stub")
+    exit_after = float(arg(argv, ["--stub-exit-after"], "0"))
+    if exit_after > 0:  # imitate a crash: print a failure line, exit with code 3
+        def die():
+            time.sleep(exit_after)
+            print("error: stub crashed on purpose (BROKE)", flush=True)
+            os._exit(3)
+        threading.Thread(target=die, daemon=True).start()
     load_s = float(arg(argv, ["--stub-load-seconds"], "1.5"))
     print("stub llama-server argv: " + " ".join(argv), flush=True)
     sim = Sim(n_slots, n_ctx, load_s)

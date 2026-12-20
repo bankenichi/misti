@@ -387,21 +387,23 @@ class Monitor:
             self.spark.append(0.0)
             return
         base = f"http://127.0.0.1:{spec['port']}"
-        st, body = http_get(base + "/health", 1.5)
+        # /slots and /metrics go through the server's task queue and can wait behind a
+        # long prompt batch, so they get more time than /health.
+        st, body = http_get(base + "/health", 2.0)
         health = {"status": st, "body": body[:200]}
         slots, metrics, props = None, None, None
         if st == 200:
-            s2, b2 = http_get(base + "/slots", 1.5)
+            s2, b2 = http_get(base + "/slots", 5.0)
             if s2 == 200:
                 try:
                     slots = json.loads(b2)
                 except ValueError:
                     pass
-            s3, b3 = http_get(base + "/metrics", 1.5)
+            s3, b3 = http_get(base + "/metrics", 5.0)
             if s3 == 200:
                 metrics = parse_metrics(b3)
             if self.props is None:
-                s4, b4 = http_get(base + "/props", 1.5)
+                s4, b4 = http_get(base + "/props", 5.0)
                 if s4 == 200:
                     try:
                         props = json.loads(b4)

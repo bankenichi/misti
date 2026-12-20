@@ -51,6 +51,7 @@ class MistiTest(unittest.TestCase):
         cfg["log_dir"] = str(Path(cls.tmp.name) / "logs")
         cfg["vars"] = {"PACK": "model.basalt", "PROFILE": "x.prof", "CVEC": "cvec.gguf"}
         cfg["stop_timeout_s"] = 10
+        cfg["presets"]["crash"] = {"label": "crash", "kind": "solo", "args": ["--stub-exit-after", "3"]}
         path = Path(cls.tmp.name) / "cfg.json"
         path.write_text(json.dumps(cfg), encoding="utf-8")
         cls.cfg = misti.load_config(str(path))
@@ -161,6 +162,23 @@ class MistiTest(unittest.TestCase):
         self.assertEqual(S["slots"][1]["role"], "subagent 1")
         st, _ = call(self.base, "/api/stop", {})
         self.assertEqual(st, 200)  # stopping when nothing runs is a no-op
+
+    def test_zz_crash_is_reported(self):
+        st, j = call(self.base, "/api/start", {"preset": "crash", "options": {"port": free_port()}})
+        self.assertEqual(st, 200, j)
+        deadline = time.time() + 20
+        S = None
+        while time.time() < deadline:
+            S = call(self.base, "/api/state")[1]
+            if S["state"] == "stopped" and S["exit_code"] is not None:
+                break
+            time.sleep(0.5)
+        self.assertEqual(S["state"], "stopped")
+        self.assertEqual(S["exit_code"], 3)
+        self.assertIn("exited with code 3", S["message"])
+        time.sleep(1.5)  # let the poller read the last log lines
+        S = call(self.base, "/api/state")[1]
+        self.assertTrue(any("BROKE" in n["line"] for n in S["notes"]), S["notes"])
 
     def test_page_served(self):
         with urllib.request.urlopen(self.base + "/", timeout=5) as r:

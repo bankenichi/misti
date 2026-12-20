@@ -34,7 +34,7 @@ h2{margin:0 0 10px;font-size:12px;font-weight:600;letter-spacing:.1em;text-trans
 .slot{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:10px}
 .slot.over{border-color:var(--bad)}
 .slot .top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
-.slot .role{font-weight:600} .slot .phase{font-size:12px;color:var(--dim)}
+.slot .role{font-weight:600} .slot .sid{color:var(--faint);font-weight:500;font-size:12px;margin-right:6px} .slot .phase{font-size:12px;color:var(--dim)}
 .slot .phase.generating{color:var(--accent2)} .slot .phase.reading{color:var(--warn)}
 .slot .bar{height:8px;margin:4px 0 6px}
 .slot.over .bar .fill{background:var(--bad)}
@@ -251,7 +251,7 @@ function renderSlots(S) {
     const b = s.budget || s.n_ctx || 1, pct = Math.min(100, 100 * s.used / b);
     const ph = s.phase === "reading prompt" ? "reading" : s.phase;
     return `<div class="slot${s.over_budget ? " over" : ""}">
-      <div class="top"><span class="role">${s.role}</span><span class="phase ${ph}">${s.phase}</span></div>
+      <div class="top"><span class="role"><span class="sid">slot ${s.id}</span>${s.role}</span><span class="phase ${ph}">${s.phase}</span></div>
       <div class="bar"><div class="fill" style="width:${pct.toFixed(2)}%"></div></div>
       <div class="kv">
         <span>context</span><b>${fmt(s.used)} / ${fmt(b)}${s.over_budget ? " · over budget" : ""}</b>
