@@ -313,6 +313,10 @@ struct llama_elastic_kv {
     // hysteresis)
     bool guard_regrow(int64_t r, std::string & err);
     void log_stats() const;
+    // the decode-call guard's and the idle guard's totals (log_stats at exit; llama_context after every prompt batch and
+    // every 1024 decode calls)
+    void log_totals() const;
+    uint64_t n_report = 0;
     // Basalt's start line (log_elastic_kv_ceiling): the cells the KV can reach before the cache meets its floor
     int64_t ceiling() const;
     // Basalt's kv_cache_spare_granules: the granules the cache can give before its floor

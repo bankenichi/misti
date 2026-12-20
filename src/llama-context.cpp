@@ -898,11 +898,12 @@ llama_context::llama_context(
                 if (const char * e = getenv("LLAMA_ELASTIC_DECODE_SLACK_MIB"); e != nullptr && atoll(e) >= 0) {
                     mgr->decode_slack = atoll(e) << 20;
                 }
-                LLAMA_LOG_INFO("llama_context: decode-call guard (LLAMA_ELASTIC_DECODE_SLICES): %s\n", mgr->decode_slices ?
+                std::fprintf(stderr, "llama_context: decode-call guard (LLAMA_ELASTIC_DECODE_SLICES): %s\n", mgr->decode_slices ?
                     format("ON (after a prompt the cache takes its room back in slices of at most %lld MiB, one a "
                         "decode call; below the margin one cut with %lld MiB to spare, read again at the next call)",
                         (long long) (mgr->slice_bytes >> 20), (long long) (mgr->decode_slack >> 20)).c_str() :
                     "OFF (the whole regrow on the first decode call after a prompt)");
+                std::fflush(stderr);
                 // LLAMA_ELASTIC_KV_STEP (cells) is for tests as well; the default is Basalt's
                 if (elastic_slots) {
                     mgr->step = LLAMA_ELASTIC_KV_GROW_SLOTS;
@@ -4428,6 +4429,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (!elastic_kv->guard(true, err)) {
             LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
         }
+        // round M: the totals as they go (a harness that ends the server with TerminateProcess never sees the exit's)
+        elastic_kv->log_totals();
+        alloc_room.graph_report();
     }
     pp_again   = 0;
     pp_off_tok = 0;
@@ -4486,6 +4490,10 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
         const bool ok = batch_inp.tokens.size() > 16 ? elastic_kv->guard(true, err) : elastic_kv->decode_guard(err);
         if (!ok) {
             LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+        }
+        if (batch_inp.tokens.size() <= 16 && (++elastic_kv->n_report & 1023) == 0) {
+            elastic_kv->log_totals(); // every 1024 decode calls
+            alloc_room.graph_report();
         }
     }
     if (host_t.on && elastic_kv && batch_inp.tokens.size() <= LLAMA_DECODE_KV_GRID_TOKENS) {

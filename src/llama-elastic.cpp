@@ -920,6 +920,10 @@ void llama_elastic_kv::log_stats() const {
         (unsigned long long) n_yields, (unsigned long long) n_guard_yields, (unsigned long long) n_guard_regrows,
         (unsigned long long) n_room_calls, (unsigned long long) n_room_yields, room_given/1048576.0, (long long) peak_cells,
         ms_moves, (long long) (in_graph_bytes >> 20), (long long) (in_graph_most >> 20), (long long) ((reserve + extra) >> 20));
+    log_totals();
+}
+
+void llama_elastic_kv::log_totals() const {
     if (decode_slices) {
         LLAMA_ELASTIC_LOG("llama_elastic_kv: decode calls (LLAMA_ELASTIC_DECODE_SLICES): %llu slices taken back (%.0f MiB, "
             "the longest %.1f ms), %llu one-cut yields (the longest %.1f ms)\n", (unsigned long long) n_slices,
