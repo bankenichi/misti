@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 236 64" role="img" aria-label="misti">
+  <title>misti</title>
+  <defs>
+    <clipPath id="misti-lockup-cone">
+      <path d="M5 55 L25 19.5 Q26.8 16.4 29.6 17.6 L32 19.2 L34.4 17.6 Q37.2 16.4 39 19.5 L59 55 Z"/>
+    </clipPath>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#15171b"/>
+  <g clip-path="url(#misti-lockup-cone)">
+    <rect width="64" height="64" fill="#2c3138"/>
+    <rect y="31" width="64" height="8" fill="#3d444d"/>
+    <rect y="39" width="64" height="8" fill="#515a65"/>
+    <rect y="47" width="64" height="9" fill="#68727f"/>
+    <path d="M0 0 H64 V24.5 H41 L36.5 29 L32 23.5 L27.5 29 L23 24.5 H0 Z" fill="#ff7a3d"/>
+  </g>
+  <text x="82" y="45" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="40" font-weight="600" letter-spacing="1.5" fill="#68727f">misti</text>
+</svg>

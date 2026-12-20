@@ -1,17 +1,38 @@
-# Atomic llama.cpp
+# misti
 
-Personal Windows/CUDA fork of
-[`AtomicBot-ai/atomic-llama-cpp-turboquant`](https://github.com/AtomicBot-ai/atomic-llama-cpp-turboquant),
-itself derived from [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp).
-This repository is maintained for one private deployment and is not intended to
-submit changes upstream. See [`NOTICE.md`](NOTICE.md) for lineage and attribution.
+misti is a personal Windows/CUDA fork of llama.cpp that brings several lines of
+work into one `llama-server`:
 
-The current primary target combines Hikari07jp's Ternary Bonsai 27B derivative
-with Prism ML's matching
-[`DSpark and mmproj artifacts`](https://huggingface.co/prism-ml/Ternary-Bonsai-27B-gguf):
-ternary Q2_0-G128 weights, block-diffusion drafting, and vision in one
-`llama-server`. Gemma 4 vision with an external assistant head and Qwen 3.6
-embedded NextN remain first-class regression targets.
+- [`AtomicBot-ai/atomic-llama-cpp-turboquant`](https://github.com/AtomicBot-ai/atomic-llama-cpp-turboquant)
+  (TurboQuant KV types), itself derived from
+  [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp);
+- mechanisms ported from two MIT engines, **Basalt** and **Strata**: the
+  `.basalt` pack loaded natively, Basalt's prompt and decode kernels, its expert
+  cache and its memory rules, Strata's control vector modes and expert profile;
+- this fork's own work on speculative decoding (DSpark, DFlash, DFlash2, MTP and
+  NextN heads, EAGLE3), mixture-of-experts placement (host experts, a card-side
+  expert cache, streaming), long contexts (elastic KV, selected-cell attention)
+  and a VRAM reserve that the process treats as not being part of the card.
+
+The repository was called `atomic-llama-cpp-turboquant` until December 2026; the
+old address redirects. The binaries keep their `llama-*` names. It is maintained
+for one private deployment and is not intended to submit changes upstream. See
+[`NOTICE.md`](NOTICE.md) for lineage and attribution. Most of the fork's own code
+and documents were written by AI agents under the owner's direction; commits name
+the model that wrote them.
+
+**Current primary target:** the Qwen4-35B-A3B NVFP4 `.basalt` pack with the
+pack's DFlash2 block drafter, at a 512k context on a 16 GB card with 1 GB of it
+reserved for other programs. That work lives on the branch `feat/basalt-port`;
+[`docs/development/basalt-port.md`](docs/development/basalt-port.md) has the
+design, every measured row and what is not yet at Basalt's speed.
+
+**Earlier targets, still regression targets:** Hikari07jp's Ternary Bonsai 27B
+derivative with Prism ML's matching
+[`DSpark and mmproj artifacts`](https://huggingface.co/prism-ml/Ternary-Bonsai-27B-gguf)
+(ternary Q2_0-G128 weights, block-diffusion drafting, and vision in one
+`llama-server`), Gemma 4 vision with an external assistant head, and Qwen 3.6
+embedded NextN.
 
 This README is the operator's entry point, not a replacement for upstream's
 general documentation. It explains what is unusual about this fork, which model
