@@ -3466,6 +3466,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             if (ggml_cuda_basalt_qsa_attn(ctx, dst)) {
                 break;
             }
+            // round M: the cell-ids form (ggml_flash_attn_ext_rows) on the block-union kernel, q8_0 in place (opt-in qsarows)
+            if (ggml_cuda_basalt_qsa_rows(ctx, dst)) {
+                break;
+            }
             ggml_cuda_flash_attn_ext(ctx, dst);
             break;
         case GGML_OP_CROSS_ENTROPY_LOSS:
