@@ -887,6 +887,11 @@ gdnreplaycut	ggml/src/ggml-cuda/basalt-wgemm.cuh	(file)	\bGGML_CUDA_BASALT_SW_GD
 gdnreplaycut	ggml/src/ggml-cuda/basalt-gdn.cu	(file)	ggml_cuda_basalt_sw_on\(cc, GGML_CUDA_BASALT_SW_GDNREPLAYCUT\)	1	required	opt-in: no cut without the switch
 gdnreplaycut	ggml/src/ggml-cuda/basalt-gdn.cu	(file)	ggml_cuda_basalt_sw_use\(GGML_CUDA_BASALT_SW_GDNREPLAYCUT	1	required	the use counter (tokens not computed)
 gdnreplaycut	ggml/src/ggml-cuda/basalt-gdn.cu	(file)	bool prefix_readers_only\(	1	required	the cut only where the pending stores alone read the cut rows
+shexpadd	ggml/src/ggml-cuda/basalt-wgemm.cu	(file)	"shexpadd"	1	required	round M: the switch (GGML_CUDA_BASALT_ON=shexpadd, opt-in), its ON line and its use counter
+shexpadd	ggml/src/ggml-cuda/basalt-wgemm.cuh	(file)	\bGGML_CUDA_BASALT_SW_SHEXPADD\b	1	required	the switch's id
+shexpadd	ggml/src/ggml-cuda/fusion.cu	(file)	ggml_cuda_try_shexp_add\(	2	required	the fusion (definition and its call in ggml_cuda_try_fuse, before the MoE weighted reduce)
+shexpadd	ggml/src/ggml-cuda/fusion.cu	(file)	ggml_cuda_basalt_sw_use\(GGML_CUDA_BASALT_SW_SHEXPADD	1	required	the use counter (tokens)
+shexpadd	ggml/src/ggml-cuda/fusion.cu	(file)	__fadd_rn\(moe\[i\], __fmul_rn\(sh\[i\], sg\[i / n\]\)\)	1	required	the product and the sum rounded separately (bit for bit with the MUL and ADD nodes)
 draft-ctx-rows	ggml/src/ggml-cpu/ops.cpp	ggml_compute_forward_get_rows	ggml_compute_forward_get_rows_i8\(	1	required	the CPU gather of I8 rows (a draft head's context rows read from the target's int8 head)
 draft-ctx-rows	ggml/src/ggml-cuda/getrows.cu	ggml_cuda_get_rows_switch_src0_type	\(const int8_t \*\) src0_d	1	required	the CUDA gather of I8 rows
 draft-ctx-rows	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_backend_cuda_device_supports_op > case GGML_OP_GET_ROWS	GGML_TYPE_I8	1	required	CUDA takes the I8 gather (else the scheduler moves the target's head to the CPU)

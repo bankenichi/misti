@@ -105,6 +105,9 @@ static const basalt_sw_def k_basalt_sw[GGML_CUDA_BASALT_SW_COUNT] = {
                       "on the tokens the pending stores read only (at least 33, the same kernels and fusions), the q "
                       "norm not at all, where nothing else reads them (Basalt's gdn_recurrence computes its own conv); "
                       "uses count the tokens not computed", "tokens" },
+    { "shexpadd", "the gated shared expert added to the routed experts' sum in one launch (MUL [n, T] x [1, T] and the "
+                  "ADD that reads it, as Basalt's prompt moe_combine adds the shared expert and its gate inside the "
+                  "combine; fusion.cu): the product and the sum rounded as the two nodes round them", "tokens" },
 };
 
 static std::atomic<uint64_t> g_basalt_sw_uses[GGML_CUDA_BASALT_SW_COUNT];
