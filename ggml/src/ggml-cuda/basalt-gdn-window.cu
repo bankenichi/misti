@@ -18,8 +18,37 @@ void ggml_cuda_basalt_gdn_window(ggml_backend_cuda_context &, ggml_tensor *) { G
 #include "ggml-backend-impl.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 
 namespace bk = basalt::kernels;
+
+// fork (round M, the decode step): the decode window's use counter (dec_gdn_rec calls and their tokens), at powers of
+// two and at exit, so a job can assert the window ran (LLAMA_GDN_BASALT=1 builds it; gdnwindow is on by default)
+static std::atomic<unsigned long long> g_gdn_dec_uses{0};
+static std::atomic<unsigned long long> g_gdn_dec_tokens{0};
+
+static void basalt_gdn_dec_totals() {
+    const unsigned long long n = g_gdn_dec_uses.load();
+    if (n > 0) {
+        fprintf(stderr, "ggml_cuda_basalt: gdnwindow: %llu uses in all (%llu tokens) on dec_gdn_rec\n", n,
+            g_gdn_dec_tokens.load());
+        fflush(stderr);
+    }
+}
+
+static void basalt_gdn_dec_count(int64_t n_tok) {
+    static std::once_flag once;
+    std::call_once(once, [] { std::atexit(basalt_gdn_dec_totals); });
+    const unsigned long long n = g_gdn_dec_uses.fetch_add(1) + 1;
+    const unsigned long long t = g_gdn_dec_tokens.fetch_add((unsigned long long) n_tok) + (unsigned long long) n_tok;
+    if ((n & (n - 1)) == 0) {
+        fprintf(stderr, "ggml_cuda_basalt: gdnwindow: %llu uses (%llu tokens) on dec_gdn_rec\n", n, t);
+        fflush(stderr);
+    }
+}
 
 static constexpr int64_t k_gdn_state = 128;   // Basalt's GDN state size (gdn_window.hpp, gdn_commit.cuh: S)
 static constexpr int64_t k_gdn_taps  = 4;     // conv taps
@@ -223,6 +252,7 @@ void ggml_cuda_basalt_gdn_window(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 a.state_out = state_out.get();
             }
             bk::dec_gdn_rec(a, (int) T, stream);
+            basalt_gdn_dec_count(T);
             if (!keep) {
                 CUDA_CHECK(cudaMemcpyAsync(state, state_out.get(), (size_t) g.n_s*sizeof(float), cudaMemcpyDeviceToDevice, stream));
             }
