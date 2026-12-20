@@ -90,6 +90,9 @@ public:
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
+    // fork (round M, LLAMA_DECODE_KV_GRID): the pools a token's top-k keeps (the budget over the pool size), 0 without pools
+    uint32_t get_kpool_top() const { return hparams_idx.indexer_kpool > 0 ? hparams_idx.indexer_top_k / hparams_idx.indexer_kpool : 0; }
+
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 

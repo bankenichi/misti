@@ -3210,7 +3210,9 @@ struct llama_model_qwen4exp : public llama_model_base {
     // (a verify takes its rows, what is left belongs to drafts it rejected)
     std::vector<int32_t> take_unread(const std::vector<int32_t> & idx) const;
     mutable std::mutex                                   pf_mutex;
-    mutable std::vector<std::pair<int32_t, uint64_t>>    pf_rows; // row, llama_prefetch_async ticket
+    // row -> the first llama_prefetch_async ticket that reads it (fork, round M: a map, so a verify's take_unread costs
+    // its own rows, not the tens of thousands a prompt's read-ahead leaves listed)
+    mutable std::unordered_map<int32_t, uint64_t>        pf_rows;
 
     // Basalt's deferred PLE gather (LLAMA_PLE_DEFER): a worker gathers a small ubatch's rows while its graph is
     // launched; made on first use, for the context whose scheduler asks first; nullptr when unavailable

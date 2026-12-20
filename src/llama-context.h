@@ -431,6 +431,26 @@ private:
     void qsa_ids_count(uint32_t n_tokens, int32_t n_layers);
     void qsa_ids_report(const char * when) const;
 
+    // fork (round M, LLAMA_QSA_SELECT): a prompt ubatch's QSA selection as one op, its device check (once), off reason
+    // and use counter
+    bool        qsa_select_resolved = false;
+    std::string qsa_select_off;
+    int64_t     qsa_select_ubatches = 0;
+    int64_t     qsa_select_passes   = 0;
+    int64_t     qsa_select_tokens   = 0;
+    void qsa_select_count(uint32_t n_tokens, int32_t n_layers);
+    void qsa_select_report(const char * when) const;
+
+    // fork (round M, the decode step, LLAMA_QSA_SELECT_DEC): a decode or verify window's QSA selection as the same op,
+    // its device check (once), off reason and use counter
+    bool        qsa_select_dec_resolved = false;
+    std::string qsa_select_dec_off;
+    int64_t     qsa_select_dec_ubatches = 0;
+    int64_t     qsa_select_dec_passes   = 0;
+    int64_t     qsa_select_dec_tokens   = 0;
+    void qsa_select_dec_count(uint32_t n_tokens, int32_t n_layers);
+    void qsa_select_dec_report(const char * when) const;
+
     // why the automatic flash attention check turned FA off for an op with an exact KV tail (for the --kv-tail error)
     std::string fa_tail_off_reason;
 
@@ -729,6 +749,11 @@ private:
         int    n_graphs = 0, n_splits = 0;
         double moe_ms = 0, sched_ms = 0;
         bool mtp = false; // an MTP context (LLAMA_CONTEXT_TYPE_MTP): the line says "draft"
+        // fork (round M): the ubatches of 2-16 tokens (a verify's): the memory's apply, the wait for the last graph's
+        // uploads, their inputs by class; the one-token ubatches' apply; the guard and regrow a call of up to 16 tokens
+        int    n_dec = 0, n_guard = 0;
+        double apply_dec_ms = 0, apply1_ms = 0, upwait_dec_ms = 0, guard_ms = 0, guard_max_ms = 0;
+        std::map<std::string, double> set_by_dec;
         void report() const;
     };
     host_timing host_t;

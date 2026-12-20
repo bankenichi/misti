@@ -33,8 +33,20 @@ basalt-experts	ggml/src/ggml-cuda/basalt-mmq-prompt.h	basalt-mmq-prompt\.h	requi
 moe-stream	src/llama-moe-cache-lru.h	llama-moe-cache-lru\.h	required	included by src/llama-moe-cache.cpp and tests/test-moe-cache-loan.cpp
 moe-stream	src/basalt/src/models/qwen4exp/serve/loan_moves.hpp	loan_moves\.hpp	required	included by src/llama-moe-cache-lru.h
 basalt-build	ggml/src/ggml-cuda/basalt/src/models/qwen4exp/kernels/qsa_prompt_attn.cu	qsa_prompt_attn\.cu	required	compiled by ggml/src/ggml-cuda/basalt/CMakeLists.txt (ggml-basalt-prompt-attn)
+qsarows	ggml/src/ggml-cuda/basalt-qsa-rows.cu	ggml_cuda_basalt_qsa_rows\b	required	compiled by ggml-cuda's source glob; called from ggml-cuda.cu
+qsarows	ggml/src/ggml-cuda/basalt/glue/qsa_rows_q80.cu	qsa_rows_q80\.cu	required	compiled by ggml/src/ggml-cuda/basalt/CMakeLists.txt (ggml-basalt-qsa-rows)
+qsaselect	ggml/src/ggml-cuda/basalt/src/models/qwen4exp/kernels/qsa_select.cu	qsa_select\.cu	required	compiled by ggml/src/ggml-cuda/basalt/CMakeLists.txt (ggml-basalt-qsa-select)
+qsaselect	ggml/src/ggml-cuda/basalt/src/models/qwen4exp/kernels/qsa_topk_part.cu	qsa_topk_part\.cu	required	compiled by ggml/src/ggml-cuda/basalt/CMakeLists.txt (ggml-basalt-qsa-select)
+qsaselect	ggml/src/ggml-cuda/basalt/src/models/qwen4exp/kernels/qsa_select_wide.cu	qsa_select_wide\.cu	required	compiled by ggml/src/ggml-cuda/basalt/CMakeLists.txt (ggml-basalt-qsa-select)
+qsaselect	ggml/src/ggml-cuda/basalt/include/basalt/models/qwen4exp/kernels/qsa_select.hpp	qsa_select\.hpp	required	included by Basalt's selection sources
+qsaselect	ggml/src/ggml-cuda/basalt/include/basalt/models/qwen4exp/kernels/qsa_two_pass.hpp	qsa_two_pass\.hpp	required	included by qsa_select.cu
+qsaselect	ggml/src/ggml-cuda/basalt-qsa-select.cu	ggml_cuda_basalt_qsa_select\b	required	compiled by ggml-cuda's source glob; called from ggml-cuda.cu
 mtp-nextn	common/speculative-mtp-rule.h	speculative-mtp-rule\.h	required	included by common/speculative.cpp and tests/test-mtp-chain.cpp
 host-upload	ggml/src/ggml-cuda/host-upload.cu,ggml/src/ggml-cuda/host-upload.cuh	host-upload\.cuh	required	included by ggml-cuda.cu
 elastic-kv	ggml/src/ggml-cuda/basalt-elastic.cu,ggml/src/ggml-cuda/basalt-elastic.cuh	basalt-elastic\.cuh	required	included by ggml-cuda.cu
 elastic-kv	src/llama-elastic.h	llama-elastic\.h	required	included by llama-context.h, llama-kv-cache.cpp, llama-moe-cache.cpp
 card-reserve	ggml/src/ggml-cuda/ggml-cuda-card.h	ggml-cuda-card\.h	required	included by common.cuh, basalt-elastic.cu and the kernels that allocate
+decode-step	src/llama-decode-step.cpp,src/llama-decode-step.h	llama-decode-step\.(cpp|h)	required	built by src/CMakeLists.txt; the header included by llama-context.cpp, llama-kv-cache.cpp, llama-memory-hybrid-idx.cpp
+keep-sampler	tools/server/server-keep-sampler.h	server-keep-sampler\.h	required	included by tools/server/server-context.cpp
+qsadec	ggml/src/ggml-cuda/basalt-qsa-dec.cu	ggml_cuda_basalt_qsa_dec\b	required	compiled by ggml-cuda's source glob; called from ggml-cuda.cu
+qsadec	ggml/src/ggml-cuda/basalt/glue/qsa_dec_q80.cu	qsa_dec_q80\.cu	required	compiled by ggml/src/ggml-cuda/basalt/CMakeLists.txt (ggml-basalt-qsa-dec)

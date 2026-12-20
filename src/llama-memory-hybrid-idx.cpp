@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-model.h"
+#include "llama-decode-step.h"
 
 #include <algorithm>
 #include <cassert>
@@ -374,6 +375,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+    uint32_t n_pool_g    = 0; // fork (round M, LLAMA_DECODE_KV_GRID): the pool count on the decode grid, 0: kpool_pad
 };
 
 namespace {
@@ -791,6 +793,21 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+
+    // fork (round M, LLAMA_DECODE_KV_GRID): a decode-sized ubatch's pool count on a grid that follows the count (64
+    // pools up to grid / kpool, llama_decode_kv_grid_pad); the pools past those of the ubatch's sequences are padding,
+    // as kpool_pad's are. Only once the pool count reaches the top-k budget: below it the graph's top-k keeps all
+    // n_pool pools, so a wider count changes k, and the ids path sums its picks in top-k order (partial_sort orders
+    // tied scores by k); at or past it k is the budget with the grid or without, and the extra pools are invisible
+    // (-inf), which never enter the heap, so the picks are the same bits
+    st.n_pool_g = 0;
+    const uint32_t n_top = mem->get_kpool_top();
+    if (const uint32_t g = llama_decode_kv_grid(ubatch.n_tokens); g > 0 && kpool_pad(st.n_pool_ub) >= n_top) {
+        const uint32_t gp = std::max<uint32_t>(64u, GGML_PAD(g / kpool, 64u));
+        const uint32_t n_base = kpool_pad(st.n_pool_ub);
+        st.n_pool_g = llama_decode_kv_grid_pad(n_base, 64, gp, kpool_pad(n_pool_max));
+        llama_decode_kv_grid_count(mem, st.n_pool_g, st.n_pool_g > n_base, true);
+    }
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -800,7 +817,8 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
-    return kpool_pad(kpool_cur().n_pool_ub);
+    const auto & st = kpool_cur();
+    return st.n_pool_g > 0 ? st.n_pool_g : kpool_pad(st.n_pool_ub);
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
@@ -834,7 +852,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+    GGML_ASSERT(n_pool == get_n_kpool());
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     GGML_ASSERT(pool_mask == nullptr || (pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens));
     GGML_ASSERT(pool_range == nullptr || pool_range->ne[1] == (int64_t) n_tokens);

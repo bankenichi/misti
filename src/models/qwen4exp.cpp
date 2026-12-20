@@ -1270,6 +1270,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_ids(
     const int64_t n_kv    = inp_kpool->n_kv;
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
 
+    // fork (round M, LLAMA_QSA_SELECT): a prompt ubatch's selection as one op on Basalt's kernels (ggml_qsa_select): the
+    // indexer's scores, the top-k, the cells and the tail of every token in one node, then its mask. Basalt's rule: the
+    // worst kept block may give only its first cells, so a list holds up to top_k + kpool - 1 cells besides the tail's
+    // rounding (the chain below keeps whole blocks). A cache of fewer pools than the top-k takes keeps the chain, and so
+    // does a decode or verify window (under 17 tokens a sequence) unless LLAMA_QSA_SELECT_DEC (round M, the decode step:
+    // the same op on the kernels Basalt's verifier runs) and 16 tokens in all, the calls the card runs on that pair (a
+    // window of several sequences with more keeps the chain); LLAMA_QSA_IDS_SORT applies to the chain only.
+    const bool qsa_dec_win = n_tokens < 17*(int64_t) std::max<uint32_t>(1u, ubatch.n_seqs_unq);
+    if ((qsa_dec_win ? cparams.qsa_select_dec && n_tokens <= 16 : cparams.qsa_select) &&
+            (int64_t) inp_kpool->n_sel == (int64_t) hparams.indexer_top_k + kpool - 1) {
+        const int64_t n_list = GGML_PAD((int64_t) inp_kpool->n_sel, 256);
+        ggml_tensor * q_c = ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q);
+        ggml_tensor * ids = ggml_qsa_select(ctx0, q_c, pooled, inp_kpool->pool_range, inp_kpool->pool_idxs,
+                inp_kpool->tail_idxs, (int) n_kv, (int) hparams.indexer_top_k, (int) n_list); // [n_list, n_tokens]
+        res->add_fused_node({LLM_FUSED_OP_QSA_SELECT, ids, il});
+        if (qsa_dec_win) {
+            res->qsa_select_dec_layers++;
+        } else {
+            res->qsa_select_layers++;
+        }
+        cb(ids, "indexer_sel_ids", il);
+        *rows_mask = ggml_qsa_select_mask(ctx0, ids); // [n_list, 1, 1, n_tokens]
+        cb(*rows_mask, "kq_mask_qsa_rows", il);
+        return ids;
+    }
+
     // the window: 256 queries (all of a shorter ubatch), doubled up to 4,096 while it fits the chunk's budget
     int64_t win = std::min<int64_t>(n_tokens, 256);
     {
@@ -2058,7 +2084,11 @@ void llama_model_qwen4exp::prefetch_next(const llama_ubatch & next, const llama_
         const uint64_t ticket = llama_prefetch_rows_async(per_layer_tok_embd, idx.data() + off, idx.size() - off);
         std::lock_guard<std::mutex> lock(pf_mutex);
         for (size_t k = off; k < idx.size(); ++k) {
-            pf_rows.emplace_back(idx[k], ticket);
+            // a row listed again keeps its first read (0: a read that was not started)
+            auto [e, fresh] = pf_rows.try_emplace(idx[k], ticket);
+            if (!fresh && (e->second == 0 || (ticket != 0 && ticket < e->second))) {
+                e->second = ticket;
+            }
         }
     }
 }
@@ -2070,31 +2100,25 @@ std::vector<int32_t> llama_model_qwen4exp::take_unread(const std::vector<int32_t
     }
     // a row still queued for the background thread is asked for here, so its read starts beside the others (a set of
     // the rows read: a prompt's read-ahead lists tens of thousands, round L piece 3)
+    // fork (round M): looked up by row; the list a prompt's read-ahead leaves (tens of thousands of rows) is not walked
+    // and hashed again for each verify
     const uint64_t done = llama_prefetch_async_done();
-    std::unordered_set<int32_t> read;
-    read.reserve(pf_rows.size());
-    for (const auto & e : pf_rows) {
-        if (e.second != 0 && e.second <= done) {
-            read.insert(e.first);
-        }
-    }
     std::vector<int32_t> need;
     need.reserve(idx.size());
     for (const int32_t r : idx) {
-        if (read.count(r) == 0) {
+        const auto e = pf_rows.find(r);
+        if (e == pf_rows.end() || e->second == 0 || e->second > done) {
             need.push_back(r);
         }
     }
     // the entries of rows this input did not ask for stay listed: the server lists the next prompt batch's rows before
-    // this batch decodes (round L review N2); a list never taken (a request that ended first) goes past 1M entries
-    const std::unordered_set<int32_t> asked(idx.begin(), idx.end());
-    size_t kept = 0;
-    for (const auto & e : pf_rows) {
-        if (asked.count(e.first) == 0) {
-            pf_rows[kept++] = e;
-        }
+    // this batch decodes (round L review N2); a list never taken (a request that ended first) goes past 1M rows
+    for (const int32_t r : idx) {
+        pf_rows.erase(r);
     }
-    pf_rows.resize(kept > (1u << 20) ? 0 : kept);
+    if (pf_rows.size() > (1u << 20)) {
+        pf_rows.clear();
+    }
     return need;
 }
 

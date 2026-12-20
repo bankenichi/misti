@@ -59,6 +59,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_TOP_K_MASK,
     LLM_FUSED_OP_HC_MIX,
     LLM_FUSED_OP_HC_MIX_BF16, // fork: the prompt's read with the residual in BF16 (ggml_hc_mix_bf16)
+    LLM_FUSED_OP_QSA_SELECT,  // fork (round M): a prompt's QSA selection as one op (ggml_qsa_select)
 };
 
 enum llm_ffn_op_type : int {
@@ -1253,6 +1254,8 @@ public:
     ggml_tensor *              t_mtp_chain_ids = nullptr; // I32 [n_steps]: the same ids in one tensor (one readback), or null
     ggml_tensor *              t_mtp_chain_top = nullptr; // fork: F32 [top_k * n_steps], each step's top_k logits (unordered), or null
     int32_t                    qsa_ids_layers  = 0;       // fork: the QSA layers that attend through their selection ids (cparams.qsa_ids)
+    int32_t                    qsa_select_layers = 0;     // fork (round M): those whose selection is one ggml_qsa_select (cparams.qsa_select)
+    int32_t                    qsa_select_dec_layers = 0; // fork (round M, the decode step): those of a decode window (cparams.qsa_select_dec)
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;

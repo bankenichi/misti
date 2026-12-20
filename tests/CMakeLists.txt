@@ -723,3 +723,6 @@ llama_build_and_test(test-elastic-arena.cpp ${PROJECT_SOURCE_DIR}/src/llama-elas
 # the fused hyper-connection read (ggml_hc_mix) against the unfused ops on the CPU, and a GPU backend that takes it
 # (ggml-cuda with GGML_CUDA_BASALT_ON=hcmix) against the CPU op; the GPU part is skipped without one
 llama_build_and_test(test-hc-mix.cpp LABEL "main behavior" LINK ggml)
+
+# fork (round M): ggml_qsa_select (Basalt's QSA prompt selection) on the CPU against a brute force of Basalt's rule
+llama_build_and_test(test-qsa-select.cpp LABEL "main behavior" LINK ggml)

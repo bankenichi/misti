@@ -2857,6 +2857,314 @@ Not yet answered: a pool growth inside a graph that the gate refuses still abort
 growth of ... does not fit the card`), since a graph cannot be run again from inside the backend; and speed was not
 measured with these builds, so what the margin and the 128-slot slack cost is not known.
 
+### Round M: the decode step (2026-12-19 and 20)
+
+Where round L's decode time went, read from its logs (the 512k job at build 7c8224f0f: the server's step timing; a
+diagnostic job at 5d89c6644: host timing and per-op timing), and what this round built for it. **Built and checked on
+the CPU only. Nothing in this section has run on the card**: its arms are in the round's single 512k job.
+
+**The decode call.** The server's step timing (`LLAMA_SERVER_STEP_TIMING`) splits a DFlash2 window into the drafter,
+the target's decode call (host time until the target's graph is queued) and the wait for its result. Per window, over
+each arm's requests:
+
+| arm (round L) | decode call, mean | over 50-step blocks | target wait, mean |
+|---|---|---|---|
+| 7 drafts a window, one 8-row graph (`df7_pack_rows_tap`) | 2.40 ms | 1.1-1.8 ms mid-request | 18.0 ms |
+| + the cumulative rule, no kept graphs (`..._cumulative`) | 9.58 ms | | |
+| + the kept verify and draft graphs (`..._cumulative_shape`) | 7.00 ms | 1.9-13.4 ms | 14.25 ms |
+
+In the kept-graphs arm the first block of each request is the high one (13.4, 6.9, 11.3 and 12.7 ms). The diagnostic
+job's host timing of the stack, per target decode call: with every graph reused (43 of 43 in a block) 1.4 ms (batch
+preparation 0.04, inputs 0.73, compute call 0.60, of which the MoE cache's begin 0.11 and the scheduler 0.49, outputs
+0.03); each verify graph built again adds 25-30 ms to its block (46 of 48 reused: a compute call of 1.17 ms on
+average; 38 of 46: 4.7 ms, and 2.8 ms of batch preparation from a scheduler reserve). Why the kept verify graphs were
+not reused, over the run: the hybrid memory's KV length 56 times (`mem_hybrid`: n_kv grew), no previous graph 48 (new
+or cleared entries), parameters 16, the k-pool count once. Three causes in the code:
+
+- **(a) The KV lengths are shapes.** ggml's graphs carry them padded to 256 cells (qwen4exp's k-pool count to 64
+  pools), so every 256 cells of growth fail each kept graph's reuse check: up to 8 kept graphs of about 3,000 nodes are
+  built, allocated and captured again.
+- **(b) A new sampler each request.** With backend sampling the server attaches a new sampler to the slot at each
+  request; `llama_set_sampler` then asks for a scheduler reserve, which clears the kept graphs, and the new sampler's
+  pointer fails the reuse check of the rest. The reserve itself costs about 130 ms of batch preparation.
+- **(c) The PLE input of a verify.** A 2-8-token verify's PLE input costs 0.44-1.2 ms a step against 0.04-0.15 ms for
+  one token: `take_unread` walked and hashed every row a prompt's read-ahead had left. (The k-pool input costs about
+  0.2 ms at 150k and grows with depth; not changed.)
+
+Basalt keeps one captured graph per verify window size and replays it with new inputs (`decode/verify/capture.cpp`,
+`execution.cpp`); its kernels read the KV lengths at run time, so a window's graph stays valid as the context grows and
+is captured again only when its session changes.
+
+**What was built** (hook features `decode-step`, `keep-sampler`, `ple-ahead-map`):
+
+- **`LLAMA_DECODE_KV_GRID=N`** (cells, rounded up to 256; on above 256). A ubatch of up to 16 tokens pads its KV
+  lengths (`n_kv` and the KV rows of every KV cache context) on a grid that follows the length: the largest
+  power-of-two multiple of 256 within 1/16 of the length, at most N, never past the cells the elastic KV has backed; a
+  QSA model's k-pool count the same way in pools (64 up to N / kpool), once that count reaches the top-k budget (the
+  fault below). A kept graph then lasts a grid's growth: past 64k with N = 4,096, 4,096 cells instead of 256. The grid
+  follows the length because a fixed one was measured and reverted: a 2,048-cell pad at a 1.2k-token conversation
+  removed the rebuilds (decode call 0.44 -> 0.26 ms) and raised the target wait 9.09 -> 9.45 ms with attention, the
+  indexer and its top-k over the masked cells (row D3 above). With the relative grid the masked cells a step reads stay
+  under 1/16 of the length, and below 8,192 cells (16 x 512) the grid is the 256-cell pad itself. Stderr at load
+  `llama_decode_step: KV grid: ON (at most N cells: ...)` or `OFF (<why>)`; the counter `llama_decode_step: KV grid: N
+  uses, N wider than the base pad, N steps, N on a k-pool count` at powers of two of the steps and of the k-pool uses,
+  and at exit (a use: a decode ubatch; wider: padded past the base pad; a step: a cache's length changed, which is when
+  the graphs that read it are built again).
+- **`LLAMA_SERVER_KEEP_SAMPLER=1`.** A request whose sampling equals the slot's last keeps the slot's backend sampler,
+  reset, instead of making a new one, and `llama_set_sampler` with the sampler already attached changes nothing (no
+  reserve; the kept graphs stay). A request with other sampling detaches the old sampler first. Stderr `server: keep
+  sampler: ON (...)` or `OFF (...)`; a line a request, `server: keep sampler: slot N kept (N kept, N made)` (or
+  `made`).
+- **The PLE read-ahead by row** (`ple-ahead-map`, under the existing `LLAMA_PLE_AHEAD`): the rows read ahead are a map
+  from row to ticket; `take_unread` looks the batch's rows up instead of walking every row left.
+- **`LLAMA_HOST_TIMING`'s decode-step line** per context: ubatches of 2-16 tokens and of one, with the memory's apply,
+  the upload wait, the inputs by class and the guard's time.
+
+**The fault, and its fix.** The first CPU check gave other tokens with the grid, from token 58 of its first request, on
+the QSA-ids path (`LLAMA_QSA_IDS=1`); the mask path was equal. The check: the pack on the CPU backend with the card
+hidden, the DFlash2 drafter with the cumulative rule and the kept graphs, backend sampling, greedy requests of 96
+tokens, a 1,024-cell grid; each arm against the same path without the switch, every switch's lines asserted (a harness
+script, not in the repo). The cause: the graph's top-k over the pools keeps min(pool count, budget) pools, the budget
+512 pools (a top-k of 2,048 cells over pools of 4). Below the budget it keeps every pool, so padding the count 64 ->
+256 changed k. The CPU top-k (`ggml_compute_forward_top_k_f32`) runs `std::partial_sort`, which is not stable and
+leaves its result unordered, so another k ordered tied scores another way; the ids path (`ggml_flash_attn_ext_rows`)
+sums its cells in list order, so the sum rounded another way. The mask path is exact under any padding: its attention
+loop skips the masked cells. At or past the budget, k is the budget with the grid and without, and the extra pools
+score -inf, which never enter the heap, so the picks are the same bits. The fix grids the pool count only there; the
+KV length is gridded at every depth.
+
+| CPU check | requests a launch | grid | result |
+|---|---|---|---|
+| 1 | 3 short (143, 39, 143 tokens) | fixed, 1,024 cells | `grid`, `grid_keep`: other tokens from token 58 of r1 |
+| 2, the fix | the same | the same | 6 arms, every request equal, every switch engaged |
+| 3, the fix | + r4, 3,510 tokens: past the budget | the same | every request equal; the k-pool count gridded (`grid`: 32 of 1,080 uses) |
+| 4, the relative grid | r4 of 9,387 tokens, `-c 12288` | 1,024 at most | every request equal, every switch engaged; padded past the base pad in 68 of 968 uses (`grid`), 158 of 1,054 (`grid_mask`) |
+
+The arms: `ref` (the QSA ids), `grid`, `keep`, `grid_keep` against it; `ref_mask` (the mask path), `grid_mask`
+against it. The kept-graph counters are host logic, the same on the card: in check 3, at the 128th verify use, the
+kept sampler had put 114 of them on a kept entry against 106 without it. What these checks do not cover on the card: the CUDA top-k's order of tied scores, and the CUDA attention
+kernel's split of a longer KV length, which can round the sum another way even on the mask path. The job's KLD arms at
+a decode's ubatch (`-ub 16`, the grid alone and with the QSA ids) measure it against the same 0.019 floor.
+
+The CPU tests of the features this round touches: `test-elastic-arena`, `test-moe-cache-loan` and
+`test-dflash2-vocab` pass; `test-moe-host` and `test-basalt-dense` skip without a device.
+
+**The ops that grow with depth.** Round L's op timing (`GGML_CUDA_OP_TIMING`, CUDA graphs off, which inflates a
+one-token graph to about 31 ms), ms per one-token graph:
+
+| op | mask path, shallow | mask path, 150k | QSA ids, shallow | QSA ids, 150k |
+|---|---|---|---|---|
+| FLASH_ATTN_EXT | 0.031 | 2.307 | 0.372 | 0.537 |
+| TOP_K | 0.241 | 0.752 | - | 0.794 |
+| GET_ROWS q8_0, 37,568 columns (the pooled keys' gather) | - | 0.581 | - | 0.582 |
+
+The mask path's growth matches its decode, 7.4 -> 10.6 ms a token; the ids path's, about 1.5 ms, its 7.8 -> 9.2. The
+depth-independent rest is led by the routed experts' NVFP4 products, HC_MIX and the 8-bit dense products. Basalt's
+counterparts of the growing ops read the cache in place: `qsa_block_scores` and `qsa_block_topk` (the indexer over the
+pooled keys and its selection), `qsa_dec_attn` (attention over the selected cells), `indexer_append`.
+
+**The repeat check.** Round L found that the hosted configuration does not repeat itself: the same 4.8k prompt twice in
+one launch parted at token 279 of 600. From the code (not measured): the hosted MoE op computes the experts that miss
+the card's cache on the host, with its own rounding of the activations (`native_quant_act` in `llama-moe-host.cpp`),
+and which experts are on the card at a step depends on when their uploads land, so the same request can take other
+arithmetic. Not changed. The job reads the prompt twice with every expert on the host through ggml (`-ot _exps=CPU`,
+no hosted op: expected equal) and twice on the default placement (expected to differ); reported, not gating.
+
+**The job.** The round's single 512k job (a local harness script, exit 6 when the script broke, 5 when a switch did
+not engage, 4 when a result is invalid, 0 when every arm held): the fit section's four arms unchanged; at the 512k
+daily configuration (a 150k read and decode at depth) the default, the QSA ids, the prompt-kernel stack, the decode
+switches alone and stacked (the grid, the kept sampler, both; `qsadec` alone; the decode selection alone), the full stack with a DFlash2 column and an MTP column;
+two profile arms (op, host and step timing: the full stack's prompt read, and its decode at depth); the repeat check;
+KLD at 16k at `-ub 4096` and at a decode's ubatch (`-ub 16`, one 16k chunk: the default, the grid, the QSA ids, both, `qsadec`, the decode selection);
+greedy equality against the default. Every arm asserts its switches' lines and counters. Basalt's row is round L's.
+
+**Basalt's decode attention (`qsadec`).** `GGML_CUDA_BASALT_ON=qsadec` runs the cell-ids attention of a decode or
+verify window (`ggml_flash_attn_ext_rows` of 1 to 16 queries, `LLAMA_QSA_IDS=1`) on Basalt's verify attention: the
+tensor-core kernel its verifier runs for every window of an INT8 cache with 8 query heads a KV head
+(`qsa_dec_attn_body.inc`: `verify_attn` and `verify_attn_merge`, called through `qsa_dec_attn` by
+`decode/verify/record_qsa.cpp`). Q.K and P.V on FP16 tensor cores with FP32 sums, a query's cells in spans of 128 run
+as 32-cell tiles with the softmax online in the log2 domain, two warps a span, the spans merged in order; a query's
+bits depend on the query alone. The fork's cache is q8_0, which Basalt's kernel does not read (its INT8 mode is codes
+with one FP16 scale per 64 values in their own arrays, its q8_0 reader is the K side of its K8/V5 hybrid), so the
+fork's file `glue/qsa_dec_q80.cu` carries Basalt's kernel and merge with the stage changed and nothing else: a row is
+a KV cell, read at cell x nb1 + head x nb2 of ggml's views (no page table), and a cell's q8_0 row (272 bytes) is copied
+whole and expanded to FP16 by Basalt's exact-code step times each 32-value block's scale, the FP16 values of
+ggml-cuda's own q8_0 conversion. The glue (`basalt-qsa-dec.cu`) compacts each query's live cells in list order (one
+warp a query) into Basalt's `ids` and `steps` (the count as the width, the KV length -1 so a list is never read as a
+whole prefix: the cells are KV slots, not ranks), checks the node's shapes (q8_0 K and V of 256 with 16-byte rows, 8
+query heads a KV head, scale 1/16, no ALiBi, softcap, sinks, bias or tail, the cell-ids graph's 0 / -inf mask) and
+names a node it does not take once on stderr with the reason. Scratch from the pool, at most 16 queries: about 4.8 MiB
+for lists of 2,304 entries, nothing that grows with the context. Stderr: `ggml_cuda_basalt: qsadec ON on device N` at
+load, `ggml_cuda_basalt: qsadec: N uses (...)` at powers of two, with `GGML_CUDA_BASALT_LOG=1` once `qsa decode
+attention runs ...`. **Built; not run on the card.** The kernel runs only there. Its `test-backend-ops` cases (the
+prompt branch's `test_qsa_rows` at 1, 3, 8 and 16 queries, and 16 on a cache whose last block is incomplete) ran on the
+CPU backend alone (`-b CPU -o FLASH_ATTN_EXT -p n_list=2304`, 8 of 8 with the prompt branch's three: the graphs build
+and the CPU path runs; nothing was compared with the card). Its arms are in the job: `dec_qsadec` against `dec`, the
+full stack with it, and a KLD row at `-ub 16` (`kld16_qsadec`) against the floor of 0.019.
+
+**The selection, and what stays.** The ops that grow with depth on the cell-ids path are the selection's more than
+the attention's: at 150k the top-k 0.794 ms and the pooled keys' gather 0.582 ms a graph, against the attention's
+growth of 0.165 ms (the table above). Basalt's verifier selects with `qsa_block_scores` (FP32) and `qsa_block_topk`
+(`qsa_select.cu`; its cluster form for calls of up to 16 queries), which the merged prompt branch's target
+`ggml-basalt-qsa-select` builds unchanged; that branch's op `GGML_OP_QSA_SELECT` (`LLAMA_QSA_SELECT`) is built for
+ubatches of 17 tokens a sequence or more. The decode form is its own switch, `LLAMA_QSA_SELECT_DEC=1` (opt-in,
+beside the prompt form's): a window of 16 tokens or fewer (under 17 a sequence; a window of several sequences with
+more keeps the chain) builds the same op, and its CUDA glue runs that call on the pair Basalt's verifier runs, as
+`decode/verify/record_qsa.cpp` calls them:
+`qsa_block_scores` in FP32 with no active-block bound and the identity skip, then `qsa_block_topk`, whose
+thread-block cluster form takes calls of up to 16 queries. It replaces the chain's pool mask, LIGHTNING_INDEXER,
+TOP_K and the gather of the picks' cells. It applies Basalt's rule, under which the worst kept block may give only
+its first cells (up to 3 cells more than the chain's 512 whole blocks), so its check is a KLD row (`kld16_seldec`), not
+a bit comparison. CPU checks (the card hidden): `test-qsa-select` 9 of 9, the four new decode and verify windows among them (the op's
+CPU reference equals a brute force of Basalt's rule and keeps every cell the chain keeps, at most 3 more);
+`test-backend-ops -b CPU -o QSA_SELECT` 10 of 10 (the CPU path only, nothing compared with the card); the pack on the
+CPU backend (`m_decode_check.py`, 96 tokens a request): with the KV grid the greedy tokens equal those without on all
+four requests, every line engaged; against the chain, r1 to r3 (under the top-k budget, where the op is not built)
+equal, and r4 (9,387 tokens) differs from its first token, since the server reads the prompt's last 4 tokens as a
+small window, which takes the op. Both r4 answers, read again with a cap of 200 tokens, are coherent and neither loops
+(the chain's lists the lens entries and runs to the cap; the op's names entry 8's subject, wind and time, slips on
+entry 19's figures for the change, and stops on its own at 93 tokens). That is no quality verdict; the KLD row gives
+one. The gather stays: the fork's indexer cache keeps the pooled rows among the per-cell rows and the
+op takes the pooled keys as one contiguous tensor, so the gather goes only with the pooled-only indexer cache
+(Basalt's layout), whose worth the 512k job's `kv_gap_150k` arm left unresolved (-1.7 %, within the spread).
+`indexer_append` (the new cells' pooled keys) does not grow with depth and is not ported.
+
+Not yet answered: what the grid, the kept sampler, `qsadec` and the decode selection save a step on the card, and
+whether the KLD at `-ub 16` of the grid, `qsadec` and the decode selection (Basalt's rule) stays at the floor.
+
+### Round M: the prompt read's kernels (2026-12-20, built without the card)
+
+Basalt reads 150k tokens in 9.15 s (about 1.0 s a 16,384-token batch at any depth); the fork's best arm (the cell-ids
+path) took 38.6 s, 3.6 s a batch at the start rising to 4.4 s. Host time outside the compute calls is 55 to 340 ms a
+batch, so the read is card time. This section ranks that card time by step, names Basalt's kernel for each step and
+ports the largest ones. **Nothing in this section has run on the card yet**: every number below is from round L's
+logs, and the new code is checked on the CPU only.
+
+**What the measured arms ran.** No arm of the 512k job or of the diagnostic runs (`fit_m.bat`, `diag_l_5d89c6644`)
+set `GGML_CUDA_BASALT_ON`, and none of their server logs holds a single `ggml_cuda_basalt` line. So none of the
+opt-in switches ran in the measured read: not `qsaunion`, `q8prompt`, `hcprompt`, `i8prompt` or `a4prompt`. The
+default-on paths (`fp8prompt`, `gdnprompt`, `a4x2prompt`, `fp4prompt`) print their once-lines only with
+`GGML_CUDA_BASALT_LOG=1`, which no arm set either, so the logs cannot show whether they ran. The job that measures
+this round has to set both variables and assert the lines.
+
+**The ranked list.** Per-op card time of one prompt batch at about 131k to 146k cells, from
+`GGML_CUDA_OP_TIMING=1` (round L's diagnostic runs, the "op timing over N graphs" blocks; percent of the timed sum).
+The cell-ids path is `op_ids` batch 8 (14,895 tokens after 131,072, ubatch 4,096, 8 graphs, 4,269.8 ms timed). The
+mask path is `op_base` batch 7 (16,384 tokens after 114,688, ubatch 2,048 by the fit, 16 graphs, 5,429.8 ms timed).
+The timing table groups nodes by op, type and row width, not by graph node, so a group is given to a step only
+where the width or the arm difference shows it.
+
+| Step | Cell-ids path (`op_ids`) | Mask path (`op_base`) | Basalt's kernel | In the fork | Ran in the arms |
+|---|---|---|---|---|---|
+| QSA attention over the selected cells | FLASH_ATTN_EXT 1,527.8 ms, 35.8 % | FLASH_ATTN_EXT 3,094.5 ms, 57.0 % | `qsa_prompt_attn_union`: the block-union kernel and the split-D fallback (`qsa_prompt_union.cu`) | mask path: `qsaunion` (round L, converts the whole cache to FP16); cell-ids path: `qsarows`, this round | no (opt-in, not set) |
+| The selection: the indexer, the top-k and the generic nodes that build the cell lists | LIGHTNING_INDEXER 369.2 ms; TOP_K 131.0 ms; the 512-wide window nodes (GET_ROWS f32 126.5, SCALE 65.5, CLAMP 56.7, ADD 54.1, LOG 53.4, ABS 52.5, SUB 51.6, CPY 43.2, REPEAT 39.3: 542.8 ms); GET_ROWS i32 78.9 ms. Together 1,121.9 ms, 26.3 % | LIGHTNING_INDEXER 310.5, TOP_K 158.5, TOP_K_MASK 58.6: 527.6 ms, 9.7 % | `qsa_block_scores_bf16` (NInfer's BF16 block scorer) then `qsa_block_topk_part` (the partitioned radix top-k), `qsa_select.cu`, `qsa_topk_part.cu` | ported unchanged this round (target `ggml-basalt-qsa-select`); the op that runs them: `GGML_OP_QSA_SELECT`, `LLAMA_QSA_SELECT=1` (piece 2 below) | no |
+| Hyper-connection reads | HC_MIX 337.1 ms, 7.9 % | HC_MIX 344.8 ms, 6.4 % | `hc_read_f8`, `fp8_a8_gemm_f32`, `gr_up_mix_f8` (`prefill/kernels.cu`) | `hcprompt` (round L) | no (opt-in, not set) |
+| Nodes 4, 8 and 32 wide (MUL 32 85.3, SUB 4 80.2, MUL 4 57.3, MUL 8 54.0, MUL_MAT f32 2048x1 46.8, REPEAT 4 30.9) | 354.5 ms, 8.3 % | 327.7 ms, 6.0 % (MUL 32 89.0, SUB 4 69.9, MUL 4 59.3, MUL 8 51.6, MUL_MAT f32 2048x1 29.9, REPEAT 4 28.0) | not attributed: present in both paths, so not the selection; the widths match the 4 hyper-connection streams and the router | not checked against `hcprompt`'s node list yet | — |
+| The int8 projections (I8 2048x8192, 4096x2048, 2048x512, 2048x4096) | 341.2 ms, 8.0 % | 380.3 ms, 7.0 % | `q8::gemm` (`prefill/q8_gemm.cu`, per-32 activation scales) | `q8prompt` (round L, opt-in); `i8prompt` (opt-in, Basalt's `gemm_segmented`); default: `dense_sk` | `dense_sk` only (no opt-in set) |
+| Routed experts | MUL_MAT_ID nvfp4 209.0 ms, 4.9 % | 282.0 ms, 5.2 % | the FP4 prompt GEMMs of `moe_fp4` | `a4x2prompt`, `fp4prompt` (default on); `a4prompt` (opt-in) | not shown (no `GGML_CUDA_BASALT_LOG`) |
+| IM2COL | 50.5 ms, 1.2 % | 59.3 ms, 1.1 % | not attributed (2.8 calls a graph, 4,096 wide) | — | — |
+| GDN chain | not among the printed rows | not among the printed rows | Basalt's GDN prompt chain | `gdnprompt` (default on) | not shown; `op_stack` batch 20 has GATED_DELTA_NET at 202.7 ms, 3.8 % |
+
+So on the cell-ids path the attention and the selection are 62 % of the batch together, and the selection's
+generic nodes alone (the window loop of `build_qsa_ids`: REPEAT, SUB, ABS, SCALE, ADD, CLAMP, LOG, CPY, GET_ROWS at
+512 wide) are 12.7 %. Basalt runs both steps as two kernels each.
+
+**Piece 1, `qsarows` (built, CPU-checked, not run on the card).** The cell-ids path hands FlashAttention each
+query's cells by id (`ggml_flash_attn_ext_rows`, `LLAMA_QSA_IDS=1`) over the q8_0 cache. Basalt's union kernel reads
+FP16 pools or Basalt's own INT8 layout (an FP16 scale per 64 values), not q8_0's 34-byte blocks, and round L's
+`qsaunion` answered that by converting the whole cache to FP16: a buffer that grows with the context, against this
+round's reserve rule. `qsarows` keeps Basalt's `union_kernel` unchanged and changes one thing in its two attention
+kernels: the stage copies each cell's q8_0 row (272 bytes for 256 values) into shared memory and expands it to FP16
+there, the codes exact and the block scale applied as Basalt's INT8 mode applies its own
+(`ggml/src/ggml-cuda/basalt/glue/qsa_rows_q80.cu`). The glue (`ggml/src/ggml-cuda/basalt-qsa-rows.cu`) compacts each
+query's live cells (id in range, mask 0) with its largest cell last, as `union_kernel` reads it, writes Basalt's
+`steps`, and runs at most 4,096 queries a launch sequence; its scratch is fixed (at most 43 MiB) and from the pool.
+Tiles whose union of blocks passes 1,280 take the split-D kernel, as in Basalt. The switch is opt-in
+(`GGML_CUDA_BASALT_ON=qsarows`); a node it does not take keeps FlashAttention and prints its reason once.
+CPU check: `test-backend-ops -b CPU -o FLASH_ATTN_EXT -p n_list=2304`, 3/3 OK (the cases `test_qsa_rows`:
+16,384 / 4,099 / 65,536 cells, shared-block tiles that take the union kernel and scattered tiles that take split-D,
+padding entries, masked entries, a query with no live cell). On the card the same command without `-b CPU` compares
+the kernels with the CPU; the speed and the KLD need the 512k job's arm with the switch on and off.
+
+What needs the card: the kernels' numerics (the `test_qsa_rows` cases on CUDA, with `GGML_CUDA_BASALT_ON=qsarows`
+and `GGML_CUDA_BASALT_LOG=1`), the speed (FLASH_ATTN_EXT's row in the op timing table with and without the switch),
+and the KLD of the cell-ids path with the switch on against off.
+
+**Piece 2, `GGML_OP_QSA_SELECT` (built, CPU-checked, not run on the card).** The selection becomes one op,
+`ggml_qsa_select(q, pooled, pool_range, pool_idxs, tail_idxs, n_kv, top_k, n_list)`: I32 cell ids `[n_list, T]`, -1
+for none, and `ggml_qsa_select_mask(ids)`, the F16 mask (0 or -inf) the cell-ids attention takes beside them
+(`qsarows` reads it as a binary mask). With `LLAMA_QSA_SELECT=1` (and `LLAMA_QSA_IDS=1`) `build_qsa_ids` builds it
+for a ubatch of 17 tokens a sequence or more when the graph's list is Basalt's width (`top_k + kpool - 1` = 2,051
+cells, padded to 2,304); decode and verify windows keep the chain. On CUDA it runs Basalt's kernels as Basalt's
+prefill calls them (`prefill/qsa.cpp`): the BF16 block scorer `qsa_block_scores_bf16` (else the 3xTF32, else the
+FP32 scorer), then `qsa_block_topk_part` (else `qsa_block_topk`), on windows of queries whose scores fit 24 MB. The
+glue (`ggml/src/ggml-cuda/basalt-qsa-select.cu`) is three small kernels: Basalt's step record per query (pos, n_kv,
+n_bid, width = min(n_kv, 2,051)) in the ubatch's block numbering, where the pools of the ubatch's other sequences
+count as blocks and score -inf (with one sequence in the ubatch the records are Basalt's own); the -inf write after
+the scorer; and the map from Basalt's cells (`4b + r`, the tail's `4 n_bid + r`) to the cache's cells, in place.
+Scratch from the pool: 16 bytes a token, one window's scores (24 MB at most), the top-k's candidates (16 MiB at
+most, a smaller slice of the window at a time when they do not fit); nothing grows with the context. The CPU runs a
+reference with the same records, keys, rule and cell order, the scores in FP32.
+
+What it changes against the chain: Basalt keeps `width - tail` cells from the complete blocks, so the worst kept
+block gives only its first `width - tail - 4(K - 1)` cells, where the chain keeps 512 whole blocks and the tail. The
+op therefore keeps at most 3 cells more than the chain, all of one block, and never fewer (the CPU test checks both).
+`LLAMA_QSA_IDS_SORT` applies to the chain only; the op's lists are ascending within the blocks and the tail last.
+
+Switch and lines: `LLAMA_QSA_SELECT=1`. The context prints `llama_context: QSA selection op ON (...)` or `OFF
+(<reason>)` once, and `llama_context: QSA selection op: N ubatches, M layer passes, K tokens` at the 1st, 2nd, 4th
+... ubatch and at exit. The CUDA backend prints `ggml_cuda_basalt: qsaselect ON on device D: ...` (or `OFF on device
+D: <reason>`) at its first support check, and `ggml_cuda_basalt: qsaselect: N uses (M queries, W windows, B on the
+BF16 scorer)` at the 1st, 2nd, 4th ... use and `... uses in all` at exit. `GGML_CUDA_BASALT_OFF=qsaselect` makes the
+device refuse the op; the context's probe then turns the switch off.
+
+CPU checks: `test-qsa-select` (the CPU op against a brute force of Basalt's rule written in each token's own
+numbering with exact integer scores: one sequence below, past and well past the top-k and a top-k partition, two and
+three sequences in one ubatch, holes in the tail; 5/5 cases OK with 0 differences in the rule, the chain comparison
+and the mask) and `test-backend-ops -b CPU -o QSA_SELECT` (6/6 OK; on the card the same cases without `-b CPU`
+compare the CUDA path with the CPU, exact ids, where a near tie can differ under BF16 operands). The graph path
+itself (`build_qsa_ids` with the switch on) has not run: no model runs on the CPU here.
+
+What needs the card: the `QSA_SELECT` cases on CUDA; the op timing table's LIGHTNING_INDEXER, TOP_K, GET_ROWS and
+512-wide rows against the new QSA_SELECT row (the selection was 1,121.9 ms of the 4,269.8 ms timed on the cell-ids
+path); the KLD of the cell-ids path with the switch on against off.
+
+**Step 3: the other rows of the profile against the switches.** A correction first: the op timing's width is the
+node's `ne[1]` (`cols=` in the key), not a source width. So the "512-wide" rows are the window loop's nodes over 512
+queries, and the "4, 8 and 32 wide" rows are nodes of 4, 8 and 32 columns; the 4-column ones are `[n_embd, hc, T]`
+stream tensors (hc = 4), which is why they appear on both paths.
+
+| Profile row (cell-ids path) | Switch that covers it | State |
+|---|---|---|
+| FLASH_ATTN_EXT, 35.8 % | `qsarows` (opt-in) | piece 1 |
+| the selection, 26.3 % | `LLAMA_QSA_SELECT=1` | piece 2 |
+| HC_MIX, 7.9 % | `hcprompt` (opt-in) | round L, never ran in a measured arm |
+| I8, 8.0 % | `q8prompt` (opt-in; takes its shapes before `i8prompt`) | round L, never ran in a measured arm |
+| MUL_MAT_ID nvfp4, 4.9 % | `a4x2prompt` (default on); `a4prompt` (opt-in) replaces it | ran or not: unknown (no `GGML_CUDA_BASALT_LOG`) |
+| GATED_DELTA_NET (op_stack 3.8 %) | `gdnprompt` (default on) | ran or not: unknown |
+| cols 4, 8 and 32 (MUL, SUB, REPEAT, MUL_MAT f32 2048x1), 8.3 % | none identified | not attributed, see below |
+| IM2COL, 1.2 % | none: the PLE block's dilated conv (`build_ple`, the layers `hparams.is_ple` names) | not ported, see below |
+
+The 4-, 8- and 32-column rows: the 4-column MUL and REPEAT nodes include the PLE block's grouped norms, gate and value
+broadcast (`[n_embd, hc, T]`) and the hyper-connection combine when its fused op is off; the 32- and 8-column MULs and
+the `2048x1` F32 product are not found by reading the builders, and SUB with 4 columns is not built by the model's
+code at all (its only `ggml_sub` is the selection's, 2,051 columns), so it may be a fused group charged to its first
+node. They cannot be assigned from the code. `GGML_CUDA_OP_TIMING_NAMES=1` (this round, with `GGML_CUDA_OP_TIMING`)
+adds each node's name without its layer suffix to the key, so the next card run names them; nothing is ported for
+them before that.
+
+The PLE block: Basalt runs its prompt PLE as two GEMMs and one kernel for the rest (`prefill/ple.cpp`,
+`native_ple_postops_batch`: the grouped norms, the gate, the dilated conv over the history, SiLU and the residual
+add); the fork runs the same block as about 25 generic nodes with IM2COL at 1.2 %. The block's total is not measured
+(its nodes share rows with others); the names option measures it. Not ported in this round: it needs its own op
+(the conv history is the fork's per-sequence conv state, written back by the graph), a CPU reference and a test, and
+it is the next piece if the named rows show it above 1 %.
+
+`qsaunion` stays off the measured path: it serves the mask path (`TOP_K_MASK` masks), which the 512k configuration
+does not use once `LLAMA_QSA_IDS=1` is set, and its whole-cache FP16 copy grows with the context. Its F16 copy is not
+removed; `qsarows` is the cell-ids path's attention. A job must not set `qsaunion` with `LLAMA_QSA_IDS=1` (no node
+would take it) nor use the mask path at 512k with `qsaunion` (the copy grows with the context).
+
 ## Not yet ported
 
 - **Round B:** the adaptive tier with heat swaps and its bus budget (the card budget and the elastic KV are in, see
@@ -2919,8 +3227,11 @@ Slips, with their count:
   under ctest without the toolkit's bin folder on PATH, and four "System Error ... was not found" dialogs reached the
   desktop. Fixed by the launcher above.
 - Python read from standard input or written by a heredoc, against the rule (`python -`, a .py file only through the
-  editor): 5. None ran anything. The third had an empty script. The fourth (2026-12-14) was also empty; it hung on its
-  interpreter and was stopped. The fifth (2026-12-14) was a helper written by a heredoc, deleted unused.
+  editor): 8. Seven ran nothing. The third had an empty script. The fourth (2026-12-14) was also empty; it hung on its
+  interpreter and was stopped. The fifth (2026-12-14) was a helper written by a heredoc, deleted unused. Round M (2026-12-19 and 20): the sixth and seventh
+  were empty `python -` heredocs (nothing ran); the eighth, a helper that edits four source lines, was written by a
+  heredoc and run. Four times more Python was given on the command line (`python -c`): an edit that failed its
+  own check, a read of a queue file, a print of a constant and an empty one (nothing ran).
 - An opt-in switch measured while it never ran: 1. Row 4b's first job (its lm2 and lm4 arms and their KLD of 0) ran
   the piece order. The context's gate excluded models with per-layer embeddings without a line, and the MoE cache read
   the switch's variable on its own and widened its ring, so the arms measured the piece order with a wider ring and the

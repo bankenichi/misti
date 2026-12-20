@@ -738,6 +738,90 @@ decision of each switch the variable names (ON, or OFF with the reason), and eac
 | `src/models/qwen4exp/kernels/native_qsa_indexer.cu` | `src/models/qwen4exp/kernels/native_qsa_indexer.cu` | none |
 | `src/models/qwen4exp/kernels/native_qsa_indexer_body.inc` | `src/models/qwen4exp/kernels/native_qsa_indexer_body.inc` | none |
 
+Round M, the prompt read's kernels (`docs/development/basalt-port.md`, "Round M: the prompt read's kernels"):
+
+- The cell-ids attention (`qsarows`): the fork's cell-ids QSA path (`LLAMA_QSA_IDS=1`) gives FlashAttention each
+  query's selected cells as ids (`ggml_flash_attn_ext_rows`) over the q8_0 cache. Basalt's block-union kernel and its
+  split-D fallback (`qsa_prompt_union.cu`, ported in round L) read FP16 pools or Basalt's own INT8 layout, so the
+  fork's file `glue/qsa_rows_q80.cu` (fork code, not a port) carries Basalt's `union_kernel` unchanged and its two
+  attention kernels with one change each: the stage copies a cell's q8_0 row (34-byte blocks) into shared memory and
+  expands it to FP16 there (the codes exact, the block scale applied as Basalt's INT8 mode applies its own), so the
+  cache is read in place and nothing is converted. The glue (`ggml/src/ggml-cuda/basalt-qsa-rows.cu`) builds Basalt's
+  `ids` and `steps` from the node's cell ids and mask (live cells compacted, the largest last, as `union_kernel`
+  reads it).
+- The selection (`qsaselect`): Basalt's prompt selection, ported unchanged as target `ggml-basalt-qsa-select`
+  (table below): `qsa_block_scores_bf16` (NInfer's BF16 block scorer, credited in Basalt's THIRD_PARTY_LICENSES),
+  `qsa_block_topk_part` (the partitioned radix top-k) and the scorers and top-k they fall back to. They run the fork's
+  op `GGML_OP_QSA_SELECT` (graph switch `LLAMA_QSA_SELECT=1`, with `LLAMA_QSA_IDS=1`), called as Basalt's prefill
+  calls them (`prefill/qsa.cpp`: windows of queries whose scores fit 24 MB). The glue
+  (`ggml/src/ggml-cuda/basalt-qsa-select.cu`) writes Basalt's step records with the ubatch's other sequences' pools
+  counted as blocks that score -inf (one sequence: Basalt's records), and maps Basalt's cells (`4b + r`, the tail's
+  `4 n_bid + r`) to the cache's cells in place.
+
+| Fork file (under `ggml/src/ggml-cuda/basalt/`) | Basalt file | Changes |
+|---|---|---|
+| `include/basalt/models/qwen4exp/kernels/qsa_select.hpp` | `include/basalt/models/qwen4exp/kernels/qsa_select.hpp` | none |
+| `include/basalt/models/qwen4exp/kernels/qsa_two_pass.hpp` | `include/basalt/models/qwen4exp/kernels/qsa_two_pass.hpp` | none |
+| `src/models/qwen4exp/kernels/qsa_select.cu` | `src/models/qwen4exp/kernels/qsa_select.cu` | none |
+| `src/models/qwen4exp/kernels/qsa_topk_part.cu` | `src/models/qwen4exp/kernels/qsa_topk_part.cu` | none |
+| `src/models/qwen4exp/kernels/qsa_select_wide.cu` | `src/models/qwen4exp/kernels/qsa_select_wide.cu` | none |
+
+| Fork file | What it is |
+|---|---|
+| `ggml/src/ggml-cuda/basalt/glue/qsa_rows_q80.cu` | Basalt's `union_kernel` (unchanged) and its `union_attn_kernel` / `split_d_kernel` with the q8_0 stage (`union_attn_q80_kernel`, `split_d_q80_kernel`); derived from Basalt (MIT) and NInfer (Apache-2.0), written by an AI agent |
+| `ggml/src/ggml-cuda/basalt-qsa-rows.cu` | the glue of `qsarows`: the node match, the lists kernel, the launches, the use counter |
+| `ggml/src/ggml-cuda/basalt-qsa-select.cu` | the glue of `qsaselect`: the step records, the other sequences' blocks at -inf, the score windows, the cell map, the mask, the ON/OFF line and the use counter |
+
+Round M hooks (the hook table's rows of `qsarows` and `qsaselect`):
+
+| File | Function or place | Identifier | What it does |
+|---|---|---|---|
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_compute_forward` (`GGML_OP_FLASH_ATTN_EXT`) | `ggml_cuda_basalt_qsa_rows(ctx, dst)` | the cell-ids QSA attention on Basalt's union kernel, q8_0 in place (`qsarows`, opt-in) |
+| `ggml/src/ggml-cuda/basalt/CMakeLists.txt` | the targets | `ggml-basalt-qsa-rows`, `ggml-basalt-qsa-select`, `list(APPEND _basalt_targets ...)` | round M's targets linked into ggml-cuda |
+| `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `test_qsa_rows` | the union and split-D kernels against the CPU |
+| `ggml/include/ggml.h`, `ggml/src/ggml.c` | the op enum, names, constructors | `GGML_OP_QSA_SELECT`, `ggml_qsa_select`, `ggml_qsa_select_mask` | the selection as one op (appended last: no op number moves) |
+| `ggml/src/ggml-cpu/ggml-cpu.c`, `ops.cpp`, `ops.h` | `ggml_compute_forward`, `ggml_get_n_tasks` | `ggml_compute_forward_qsa_select` | the CPU reference |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_compute_forward`, `ggml_backend_cuda_device_supports_op` | `ggml_cuda_basalt_qsa_select`, `ggml_cuda_basalt_qsa_select_supported` | the op on Basalt's kernels (`qsaselect`) |
+| `ggml/src/ggml-cuda/basalt-qsa-rows.cu` | `basalt_qsa_rows_mask_binary` | `GGML_OP_QSA_SELECT` | `qsarows` takes the op's mask as a binary mask |
+| `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-context.cpp/.h` | the cparam, the fused-op probe, the counter | `qsa_select`, `LLM_FUSED_OP_QSA_SELECT`, `LLAMA_QSA_SELECT`, `qsa_select_count` | the graph switch, its ON/OFF line and its counter |
+| `src/models/qwen4exp.cpp` | `build_qsa_ids` | `ggml_qsa_select`, `ggml_qsa_select_mask` | a prompt ubatch's selection as the op |
+| `tests/test-backend-ops.cpp`, `tests/CMakeLists.txt` | the cases, the targets | `test_qsa_select`, `test-qsa-select` | the card against the CPU; the CPU against a brute force of Basalt's rule |
+
+Round M, the decode step's kernel (`docs/development/basalt-port.md`, "Round M: the decode step"):
+
+- The cell-ids attention of a decode or verify window (`qsadec`): Basalt's verifier runs `qsa_dec_attn`'s
+  tensor-core kernel (`verify_attn` and `verify_attn_merge` in `qsa_dec_attn_body.inc`) for the rows of every window of
+  an INT8 cache with 8 query heads a KV head. It reads Basalt's INT8 layout (codes, one FP16 scale per 64 values) through
+  a page table, not q8_0's 34-byte blocks, so the fork's file `glue/qsa_dec_q80.cu` (fork code, not a port) carries the
+  two kernels and their helpers with the stage changed: a row is a KV cell read at cell * nb1 + head * nb2, its q8_0 row
+  copied whole and expanded to FP16 by Basalt's exact-code step times each block's scale; the arithmetic is Basalt's as
+  written. The glue (`ggml/src/ggml-cuda/basalt-qsa-dec.cu`) builds Basalt's `ids` and `steps` from the node's cell ids
+  and mask (live cells compacted in list order, the KV length -1 so no list is read as a whole prefix).
+- The selection of a decode or verify window (`LLAMA_QSA_SELECT_DEC`): the merged prompt branch's op
+  `GGML_OP_QSA_SELECT`, built for a window of 16 tokens or fewer (under 17 a sequence); in its CUDA glue
+  (`ggml/src/ggml-cuda/basalt-qsa-select.cu`, fork code) a call of 16 queries or fewer runs the pair Basalt's
+  verifier runs (`decode/verify/record_qsa.cpp`): `qsa_block_scores` (FP32) with no active-block bound and the
+  identity skip, then `qsa_block_topk` (its thread-block cluster form for calls of up to 16 queries), from the
+  target `ggml-basalt-qsa-select` as built. The step records, the other sequences' blocks and the cell map are
+  the prompt branch's glue.
+
+| Fork file | What it is |
+|---|---|
+| `ggml/src/ggml-cuda/basalt/glue/qsa_dec_q80.cu` | Basalt's `verify_attn` and `verify_attn_merge` with the q8_0 stage, each changed line marked `fork:`; derived from Basalt (MIT) and NInfer (Apache-2.0), written by an AI agent |
+| `ggml/src/ggml-cuda/basalt-qsa-dec.cu` | the glue of `qsadec`: the node match, the lists kernel, the launch, the use counter |
+
+Round M hooks of the decode step's kernels (the hook table's rows of `qsadec` and `seldec`):
+
+| File | Function or place | Identifier | What it does |
+|---|---|---|---|
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | `ggml_cuda_compute_forward` (`GGML_OP_FLASH_ATTN_EXT`) | `ggml_cuda_basalt_qsa_dec(ctx, dst)` | the cell-ids QSA attention of 1 to 16 queries on Basalt's verify attention, q8_0 in place (`qsadec`, opt-in) |
+| `ggml/src/ggml-cuda/basalt/CMakeLists.txt` | the targets | `ggml-basalt-qsa-dec`, `list(APPEND _basalt_targets ggml-basalt-qsa-dec)` | the kernel's target linked into ggml-cuda |
+| `tests/test-backend-ops.cpp` | `make_test_cases_eval` | `test_qsa_rows(65536, 2304, n_q_dec)` | the kernel against the CPU at 1, 3, 8 and 16 queries |
+| `src/models/qwen4exp.cpp` | `build_qsa_ids` | `qsa_dec_win ? cparams.qsa_select_dec && n_tokens <= 16 : cparams.qsa_select` | a decode or verify window's selection as the merged op (`LLAMA_QSA_SELECT_DEC`, opt-in) |
+| `src/llama-context.cpp`, `.h`, `src/llama-cparams.h`, `src/llama-graph.h`, `.cpp` | the constructor, `resolve_fused_ops`, `process_ubatch` | `"LLAMA_QSA_SELECT_DEC"`, `llm_fused_op_qsa_select_dec_probe`, `qsa_select_dec_count(`, `qsa_select_dec_layers` | the switch's one reader, its device check and ON line, its counter |
+| `ggml/src/ggml-cuda/basalt-qsa-select.cu` | `ggml_cuda_basalt_qsa_select` | `bk::qsa_block_scores(`, `bk::qsa_block_topk(`, `basalt_qsa_sel_dec_count(` | a call of 16 queries or fewer on Basalt's verify-path pair |
+| `tests/test-qsa-select.cpp`, `tests/test-backend-ops.cpp` | `main`, `make_test_cases_eval` | `a decode token past the top-k`, `test_qsa_select(9001, 0, 1)` | the op at decode and verify sizes |
+
 ## Hooks in upstream-owned files
 
 The glue calls into these files from code the fork shares with upstream llama.cpp, where a merge can drop a call
@@ -876,5 +960,7 @@ hooks are the rows of the features `basalt-dense`, `basalt-wgemm`, `basalt-exper
 | `include/llama.h`, `common/arg.cpp`, `src/llama.cpp`, `src/llama-context.cpp`, `src/llama-elastic.h`, `src/llama-elastic.cpp` | `--vram-reserve-mib`'s handler, the model load, the elastic manager | `llama_vram_reserve_set(`, `llama_vram_reserve_apply();`, `LLAMA_ELASTIC_MARGIN_MIB`, `LLAMA_ELASTIC_GUARD_EVERY` | the reserve reaches the backend before the load; the manager keeps a margin on the card instead of the reserve |
 | `ggml/include/ggml-backend.h`, `ggml/src/ggml-backend.cpp`, `src/llama-context.cpp`, `src/llama-moe-cache.cpp` | the lending buffer type, `pp_lend_bytes`, `decode` / `decode_once`, `pp_lendable` | `GGML_BACKEND_LEND_NONE`, `LLAMA_DECODE_PP_AGAIN`, `stream_n_expert(g) - 128` | round M, the loan's rules from Basalt's `serve/loans.cpp` `plan_lend` (a loan leaves 128 slots) and `qfn_read.cpp` `lend()` (a part's loan is planned again); the fork's glue: a chunk with no loan gets no device buffer and its batch runs again |
 | `ggml/include/ggml.h`, `ggml/src/ggml.c`, `ggml/src/ggml-cpu/ops.cpp`, `ggml/src/ggml-cuda/basalt/CMakeLists.txt`, `src/llama-graph.h`, `src/llama-cparams.h`, `src/llama-context.cpp`, `src/models/qwen4exp.cpp` | `ggml_hc_mix_bf16`, `ggml_compute_forward_hc_mix`, the targets, the fused op ids, the cparams, `resolve_fused_ops`, `build_hc_mix_fused` and `hc_flush` | `ggml_hc_mix_bf16(`, `ggml-basalt-prefill-kernels`, `LLM_FUSED_OP_HC_MIX_BF16`, `fused_hc_mix_bf16`, `llm_fused_op_hc_mix_bf16_probe` | row 3: a prompt's hyper-connection reads with the residual in BF16 on Basalt's prompt-chunk kernels (`hcprompt`, opt-in) |
+| `src/llama-kv-cache.cpp`, `src/llama-memory-hybrid-idx.cpp` / `.h`, `src/llama-context.cpp`, `src/CMakeLists.txt` | `llama_kv_cache_context::apply`, `kpool_build_state`, `get_n_kpool`, the constructor, `~llama_context` | `llama_decode_kv_grid(`, `get_kpool_top()`, `llama_decode_step_announce();` | round M, the decode step (`LLAMA_DECODE_KV_GRID`): a decode ubatch's KV and pool lengths on a coarser grid, so a kept graph lasts across growth (the fork's form of Basalt's graph per window size with lengths read at run time, `Verifier::capture`); no Basalt source |
+| `src/llama-context.cpp`, `tools/server/server-context.cpp` | `set_sampler`, `launch_slot_with_task`, `server_slot::reset` | `it->second == sampler`, `keep_sampler.keep(`, `server_keep_sampler_on()` | round M (`LLAMA_SERVER_KEEP_SAMPLER`): the slot's backend sampler stays attached across requests, so the kept graphs are not dropped by a reserve (Basalt recaptures its verify graphs only when stale); no Basalt source |
 
 This index was written by an AI agent (Claude Opus 5.5) for the fork's owner.
