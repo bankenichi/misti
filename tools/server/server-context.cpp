@@ -12,6 +12,7 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
+#include "server-keep-sampler.h" // fork (round M): LLAMA_SERVER_KEEP_SAMPLER
 
 #include "build-info.h"
 #include "common.h"
@@ -666,7 +667,10 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        // fork (round M, LLAMA_SERVER_KEEP_SAMPLER): the slot's sampler stays attached for its next request
+        if (!server_keep_sampler_on()) {
+            llama_set_sampler(ctx_tgt, id, nullptr);
+        }
 
         // clear alora start
         alora_invocation_start = -1;
@@ -1393,6 +1397,8 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
 
+    server_keep_sampler keep_sampler; // fork (round M): LLAMA_SERVER_KEEP_SAMPLER
+
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
@@ -1804,6 +1810,7 @@ private:
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
         }
+        keep_sampler.init(slots.size()); // fork (round M): the switch's ON / OFF line
 
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
@@ -2501,8 +2508,17 @@ private:
 
         // initialize samplers
         if (task.need_sampling()) {
+            // fork (round M, LLAMA_SERVER_KEEP_SAMPLER): a request with the slot's last sampling keeps its sampler
+            const bool keep_smpl = keep_sampler.keep(slot.id, slot.smpl.get(), task.params.sampling,
+                task.params.sampling.backend_sampling && task.type != SERVER_TASK_TYPE_TTS &&
+                !(task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs));
             try {
-                slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                if (keep_smpl) {
+                    common_sampler_reset(slot.smpl.get());
+                } else {
+                    keep_sampler.drop(ctx_tgt, slot.id); // the context must not hold the sampler freed here
+                    slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                }
             } catch (std::exception & e) {
                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
                 send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
@@ -2525,6 +2541,7 @@ private:
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
+            keep_sampler.done(slot.id, slot.smpl.get(), task.params.sampling, use_backend_sampling, keep_smpl);
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
@@ -2536,6 +2553,7 @@ private:
                 slot.spec_synth_rng.seed(seed);
             }
         } else {
+            keep_sampler.drop(ctx_tgt, slot.id); // fork (round M): the kept sampler is freed here
             slot.smpl.reset();
         }
 

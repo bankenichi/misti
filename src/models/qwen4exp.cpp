@@ -2058,7 +2058,11 @@ void llama_model_qwen4exp::prefetch_next(const llama_ubatch & next, const llama_
         const uint64_t ticket = llama_prefetch_rows_async(per_layer_tok_embd, idx.data() + off, idx.size() - off);
         std::lock_guard<std::mutex> lock(pf_mutex);
         for (size_t k = off; k < idx.size(); ++k) {
-            pf_rows.emplace_back(idx[k], ticket);
+            // a row listed again keeps its first read (0: a read that was not started)
+            auto [e, fresh] = pf_rows.try_emplace(idx[k], ticket);
+            if (!fresh && (e->second == 0 || (ticket != 0 && ticket < e->second))) {
+                e->second = ticket;
+            }
         }
     }
 }
@@ -2070,31 +2074,25 @@ std::vector<int32_t> llama_model_qwen4exp::take_unread(const std::vector<int32_t
     }
     // a row still queued for the background thread is asked for here, so its read starts beside the others (a set of
     // the rows read: a prompt's read-ahead lists tens of thousands, round L piece 3)
+    // fork (round M): looked up by row; the list a prompt's read-ahead leaves (tens of thousands of rows) is not walked
+    // and hashed again for each verify
     const uint64_t done = llama_prefetch_async_done();
-    std::unordered_set<int32_t> read;
-    read.reserve(pf_rows.size());
-    for (const auto & e : pf_rows) {
-        if (e.second != 0 && e.second <= done) {
-            read.insert(e.first);
-        }
-    }
     std::vector<int32_t> need;
     need.reserve(idx.size());
     for (const int32_t r : idx) {
-        if (read.count(r) == 0) {
+        const auto e = pf_rows.find(r);
+        if (e == pf_rows.end() || e->second == 0 || e->second > done) {
             need.push_back(r);
         }
     }
     // the entries of rows this input did not ask for stay listed: the server lists the next prompt batch's rows before
-    // this batch decodes (round L review N2); a list never taken (a request that ended first) goes past 1M entries
-    const std::unordered_set<int32_t> asked(idx.begin(), idx.end());
-    size_t kept = 0;
-    for (const auto & e : pf_rows) {
-        if (asked.count(e.first) == 0) {
-            pf_rows[kept++] = e;
-        }
+    // this batch decodes (round L review N2); a list never taken (a request that ended first) goes past 1M rows
+    for (const int32_t r : idx) {
+        pf_rows.erase(r);
     }
-    pf_rows.resize(kept > (1u << 20) ? 0 : kept);
+    if (pf_rows.size() > (1u << 20)) {
+        pf_rows.clear();
+    }
     return need;
 }
 

@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-decode-step.h" // fork (round M): the decode step's switches
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -525,6 +526,7 @@ llama_context::llama_context(
             model.arch == LLM_ARCH_DFLASH ? "draft" : "verify");
         fflush(stderr);
     }
+    llama_decode_step_announce(); // fork (round M): LLAMA_DECODE_KV_GRID's ON / OFF line, once
 
     // fork (round L piece 3): LLAMA_PROMPT_LEND=1 (the expert cache lends a prompt batch its buffers) or =host (the CPU
     // check: the context lends), see pp_lend_on; decided at the first reserve, when the MoE cache exists (pp_setup)
@@ -1143,6 +1145,7 @@ llama_context::~llama_context() {
     if (ple_ahead) {
         ple_ahead_report(true);
     }
+    llama_decode_step_report(true); // fork (round M)
     if (lm_group > 0) {
         // stderr: a server's log hides the library's info lines
         uint64_t skipped = 0;
@@ -3050,6 +3053,26 @@ void llama_context::host_timing::report() const {
     fprintf(stderr, "llama_context: host timing (LLAMA_HOST_TIMING): %s context, batched graphs: compute call = MoE "
         "cache begin %.3f ms + scheduler %.3f ms (%.1f splits) a graph; inputs a ubatch of more than one token (ms): %s\n",
         who, moe_ms/ng, sched_ms/ng, n_splits/ng, inputs.empty() ? "-" : inputs.c_str());
+    // fork (round M): the decode step's parts outside the buckets above (the memory's apply, the guard) and a verify's
+    // inputs alone (the classes above mix them with a prompt's)
+    {
+        std::vector<std::pair<double, std::string>> byd;
+        for (const auto & [k, v] : set_by_dec) {
+            byd.emplace_back(v, k);
+        }
+        std::sort(byd.begin(), byd.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+        const double nv = n_dec > 0 ? n_dec : 1;
+        std::string vin;
+        for (size_t i = 0; i < byd.size() && i < 6; ++i) {
+            vin += format("%s%s %.3f", i == 0 ? "" : ", ", byd[i].second.c_str(), byd[i].first / nv);
+        }
+        const double ng1 = n_guard > 0 ? n_guard : 1;
+        fprintf(stderr, "llama_context: host timing (LLAMA_HOST_TIMING): %s context, decode step: %d ubatches of 2-16 "
+            "tokens: memory apply %.3f ms, upload wait %.3f ms, inputs (ms): %s; %d of one token: memory apply %.3f ms; "
+            "guard and regrow %.3f ms a call of up to 16 tokens (%d calls, max %.3f ms)\n",
+            who, n_dec, apply_dec_ms/nv, upwait_dec_ms/nv, vin.empty() ? "-" : vin.c_str(), n_ubatch1,
+            apply1_ms/nu1, guard_ms/ng1, n_guard, guard_max_ms);
+    }
     fflush(stderr);
 }
 
@@ -3317,6 +3340,15 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
+    // fork (round M, LLAMA_SERVER_KEEP_SAMPLER): the chain attached to seq_id again (a server slot's kept sampler,
+    // reset for its next request): its backend state and the graphs that sample with it stand, no reserve
+    if (sampler) {
+        const auto it = sampling.samplers.find(seq_id);
+        if (it != sampling.samplers.end() && it->second == sampler) {
+            return true;
+        }
+    }
+
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         static bool warned = false;
         if (!warned) {
@@ -3437,10 +3469,17 @@ void llama_context::set_adapter_cvec_seq(llama_seq_id seq_id, bool enabled) {
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     // layer-major prompt order: a replayed piece's memory state was put back by replay_seek
+    const int64_t t_ap0 = host_t.on ? ggml_time_us() : 0; // fork (round M): the apply's time, LLAMA_HOST_TIMING
     if (mctx && !lm_cur.replay && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+    const bool host_dec = host_t.on && gtype != LLM_GRAPH_TYPE_ENCODER && ubatch.n_tokens > 1 &&
+                          ubatch.n_tokens <= LLAMA_DECODE_KV_GRID_TOKENS;
+    if (host_t.on && gtype != LLM_GRAPH_TYPE_ENCODER && ubatch.n_tokens <= LLAMA_DECODE_KV_GRID_TOKENS) {
+        (host_dec ? host_t.apply_dec_ms : host_t.apply1_ms) += (ggml_time_us() - t_ap0) / 1000.0;
+        host_t.n_dec += host_dec;
     }
 
     auto * res = get_gf_res_prev();
@@ -3528,7 +3567,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // fork: the last graph's batched upload may still read them (ggml_backend_sched_set_deferred_host_uploads)
+        const int64_t t_uw0 = host_dec ? ggml_time_us() : 0;
         ggml_backend_sched_wait_host_uploads(sched.get());
+        if (host_dec) {
+            host_t.upwait_dec_ms += (ggml_time_us() - t_uw0) / 1000.0; // fork (round M)
+        }
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         if (host_on && !host_one) {
@@ -3536,7 +3579,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             for (auto & input : res->inputs) {
                 const int64_t t_i0 = ggml_time_us();
                 input->set_input(&ubatch);
-                host_t.set_by[typeid(*input).name()] += (ggml_time_us() - t_i0) / 1000.0;
+                const double ms = (ggml_time_us() - t_i0) / 1000.0;
+                host_t.set_by[typeid(*input).name()] += ms;
+                if (host_dec) {
+                    host_t.set_by_dec[typeid(*input).name()] += ms; // fork (round M): a verify's inputs alone
+                }
             }
         } else {
             res->set_inputs(&ubatch);
@@ -4150,6 +4197,7 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
 
     // the card's budget at run time (llama_elastic_kv::guard): a prompt batch reads the free memory first, decode
     // steps every LLAMA_ELASTIC_GUARD_EVERY calls
+    const int64_t t_gd0 = host_t.on ? ggml_time_us() : 0; // fork (round M): the guard's time, LLAMA_HOST_TIMING
     if (elastic_kv) {
         // round M: a prompt's margin, and at the first decode step after the prompt the cache takes it back (Basalt's
         // cache_regrow_side after a release: an event, not the guard's hysteresis)
@@ -4173,6 +4221,12 @@ int llama_context::decode_once(const llama_batch_ext & batch_inp) {
         if (!elastic_kv->guard(batch_inp.tokens.size() > 16, err)) {
             LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
         }
+    }
+    if (host_t.on && elastic_kv && batch_inp.tokens.size() <= LLAMA_DECODE_KV_GRID_TOKENS) {
+        const double ms = (ggml_time_us() - t_gd0) / 1000.0;
+        host_t.guard_ms    += ms;
+        host_t.guard_max_ms = std::max(host_t.guard_max_ms, ms);
+        host_t.n_guard++;
     }
 
     // LLAMA_HOST_TIMING (fork): the batch's preparation, up to its first ubatch; a batch of one token (a draft's) has

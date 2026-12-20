@@ -6,6 +6,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-decode-step.h"
 
 #include <algorithm>
 #include <functional>
@@ -4658,6 +4659,13 @@ bool llama_kv_cache_context::apply() {
     kv->tail_assign(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    // fork (round M, LLAMA_DECODE_KV_GRID): a decode-sized ubatch's lengths on a coarser grid, within the backed cells
+    if (const uint32_t g = llama_decode_kv_grid(ubatches[i_cur].n_tokens); g > 0) {
+        const uint32_t cap = kv->elastic_cap(kv->get_size());
+        n_kv      = llama_decode_kv_grid_pad(n_kv, g, cap);
+        n_kv_rows = n_kv_rows > 0 ? llama_decode_kv_grid_pad(n_kv_rows, g, cap) : 0;
+        llama_decode_kv_grid_count(kv, n_kv);
+    }
 
     if (kv->get_turbo_innerq_scale_inv() != nullptr && turbo_innerq_needs_tensor_update()) {
         ggml_tensor * scale = kv->get_turbo_innerq_scale_inv();
