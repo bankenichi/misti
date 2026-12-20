@@ -14,6 +14,10 @@ work into one `llama-server`:
   expert cache, streaming), long contexts (elastic KV, selected-cell attention)
   and a VRAM reserve that the process treats as not being part of the card.
 
+The name: a misti is a cross between a llama and an alpaca, and Misti is a
+stratovolcano. The fork crosses several llama.cpp lines with two engines named
+after rock, Basalt and Strata.
+
 The repository was called `atomic-llama-cpp-turboquant` until December 2026; the
 old address redirects. The binaries keep their `llama-*` names. It is maintained
 for one private deployment and is not intended to submit changes upstream. See
