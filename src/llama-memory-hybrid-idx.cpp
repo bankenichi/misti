@@ -668,6 +668,21 @@ bool llama_memory_hybrid_idx_context::apply() {
         res = res & ctx_idx->apply();
     }
 
+    // fork (round M, LLAMA_DECODE_KV_GRID): the indexer cache tracks the attention cache cell for cell, so a ubatch on
+    // the grid pads both to one length: each caps the grid at its own backed cells, which differ under the elastic KV
+    // (the attention cache grows and is trimmed by the elastic manager, the indexer cache need not be), so both take
+    // the smaller cap, within the backed cells of each
+    if (res && ctx_idx) {
+        auto * ka = const_cast<llama_kv_cache_context *>(get_attn());
+        auto * ki = static_cast<llama_kv_cache_context *>(ctx_idx.get());
+        const uint32_t ca = ka != nullptr ? ka->grid_cap() : 0;
+        const uint32_t ci = ki->grid_cap();
+        if (ca > 0 && ci > 0 && ca != ci) {
+            ka->grid_recap(std::min(ca, ci));
+            ki->grid_recap(std::min(ca, ci));
+        }
+    }
+
     // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
     if (res && kpool_track()) {
         mem->kpool_layout_update();

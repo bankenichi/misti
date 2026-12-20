@@ -1010,6 +1010,9 @@ decode-step	src/CMakeLists.txt	(file)	llama-decode-step\.cpp	1	required	round M:
 decode-step	src/llama-kv-cache.cpp	(file)	#include "llama-decode-step\.h"	1	required	
 decode-step	src/llama-kv-cache.cpp	(file)	llama_decode_kv_grid\(ubatches\[i_cur\]\.n_tokens\)	1	required	apply(): a decode-sized ubatch's n_kv on the grid, within the backed cells
 decode-step	src/llama-kv-cache.cpp	(file)	llama_decode_kv_grid_pad\(n_kv, 256, g, cap\)	1	required	the grid follows the length: a power-of-two multiple of 256 within 1/16 of it, at most the switch's cells
+decode-step	src/llama-kv-cache.cpp	(file)	void llama_kv_cache_context::grid_recap\(uint32_t cap\)	1	required	the lengths put back on the grid under another cap (a memory of several caches pads a ubatch alike)
+decode-step	src/llama-kv-cache.h	(file)	uint32_t grid_cap\(\) const;	1	required	
+decode-step	src/llama-memory-hybrid-idx.cpp	(file)	ki->grid_recap\(std::min\(ca, ci\)\);	1	required	the attention and indexer caches on the smaller grid cap: the elastic KV backs them differently, and the indexer cache must track the attention cache cell for cell
 decode-step	src/llama-memory-hybrid-idx.cpp	(file)	#include "llama-decode-step\.h"	1	required	
 decode-step	src/llama-memory-hybrid-idx.cpp	(file)	llama_decode_kv_grid\(ubatch\.n_tokens\); g > 0 && kpool_pad\(st\.n_pool_ub\) >= n_top	1	required	kpool_build_state: the pool count on the grid only at or past the top-k budget (the ids path's picks stay the same bits)
 decode-step	src/llama-memory-hybrid-idx.cpp	(file)	st\.n_pool_g > 0 \? st\.n_pool_g : kpool_pad\(st\.n_pool_ub\)	1	required	get_n_kpool: the graph's pool count
